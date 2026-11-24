@@ -36,6 +36,7 @@ from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.policies.utils import populate_queues
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.utils.device_utils import accelerator_module, is_amp_available
 from lerobot.utils.import_utils import require_package
 
 from .configuration_lingbot_vla_v2 import LingbotVLAV2Config as LeRobotLingbotVLAV2Config
@@ -1963,12 +1964,29 @@ class DistillationTeachers:
     """Frozen teachers of the dual-query distillation (upstream ``build_depth_model`` / ``build_video_model``
     and ``get_depth_target`` / ``get_video_target``). Not an ``nn.Module``: never saved, moved or trained.
 
-    On CUDA they run in upstream's precision (bf16 autocast, MoGe in fp16, DINO-Video bf16 weights)."""
+    On any accelerator they run in upstream's precision (bf16 autocast, MoGe in fp16, DINO-Video
+    bf16 weights)."""
 
     def __init__(self, params: dict, device: torch.device):
         require_package("scipy", extra="scipy-dep")  # MoGe's focal/shift recovery
         self.params, self.device = params, device
-        self.mixed = device.type == "cuda"
+        # Any accelerator, not CUDA alone -- the gate g05 had in three places, here in one. This
+        # one flag drives the author's released teacher precision: the weight cast in
+        # `_load_depth`, the DINO-Video dtype, `use_fp16` on both depth teachers, and the
+        # autocast region in `targets`. `device.type == "cuda"` therefore left all three frozen
+        # teachers in FP32 on an Ascend NPU, and because `enabled=False` suppresses an enclosing
+        # autocast rather than merely declining to cast, `--accelerator.mixed_precision=bf16`
+        # could not reach inside them either.
+        #
+        # Measured on a 950PR at bs8: GEMM is 45.4% of device time running at 69.6 TFLOP/s,
+        # which is neither this machine's BF16 ceiling at these shapes (201-354 TFLOP/s, probed
+        # on the model's own GEMM shapes) nor its FP32 one (23.2). Solving that mix puts about
+        # 28% of the GEMM FLOPs in FP32 -- and that minority takes some 83% of the GEMM time.
+        #
+        # `accelerator_module` as well as `is_amp_available`: CPU has autocast but must not have
+        # its weights cast, and MoGe's region is FP16, which CPU autocast accepts and then
+        # warns-and-disables. Requiring an accelerator leaves CPU behaviour unchanged.
+        self.mixed = accelerator_module(device) is not None and is_amp_available(device.type)
         self.moge = self._load_depth(MoGe2, "moge", torch.float16)
         self.morgbd = self._load_depth(MoRGBDEncoder, "morgbd", torch.bfloat16)
         self.video = None
