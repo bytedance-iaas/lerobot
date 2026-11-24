@@ -35,6 +35,7 @@ from torch import Tensor
 
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.utils import log_model_loading_keys
+from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import require_package
 
 from .configuration_dreamzero import TRAINING_MODES, DreamZeroConfig
@@ -431,7 +432,11 @@ class DreamZeroPolicy(PreTrainedPolicy):
         if path.exists() or not path.with_name("model.safetensors.index.json").exists():
             return super()._load_as_safetensor(model, model_file, map_location, strict)
 
-        state_dict = gear_checkpoint.load_state_dict(path.parent, device=map_location)
+        # Resolve the bare device string: safetensors maps it to index 0 whatever the current
+        # device, so without this every rank of a multi-device run loads all 46 GB onto device 0.
+        state_dict = gear_checkpoint.load_state_dict(
+            path.parent, device=resolve_safetensors_device(map_location)
+        )
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
         log_model_loading_keys(missing_keys, unexpected_keys)
         return model
