@@ -89,15 +89,28 @@ def get_safe_torch_device(try_device: str, log: bool = False) -> torch.device:
 def resolve_safetensors_device(map_location: str | torch.device) -> str:
     """Resolve a device string for a safetensors load, working around a device-mapping quirk.
 
-    safetensors' load maps the bare string "cuda" to cuda:0 regardless of the current device
-    (unlike torch's .to("cuda"), which honors torch.cuda.current_device()). Under multi-GPU
-    accelerate/FSDP every rank would then load its weights onto GPU 0, OOMing it before sharding.
-    Resolve "cuda" to the concrete current-device index so each rank loads onto its own GPU.
+    safetensors' load maps a bare device string to index 0 regardless of the current device
+    (unlike torch's .to("cuda"), which honors torch.cuda.current_device()). Under a multi-device
+    accelerate/FSDP run every rank would then load its weights onto device 0, OOMing it before
+    sharding. Resolve the bare string to the concrete current-device index so each rank loads
+    onto its own device.
+
+    This holds for any accelerator, not just CUDA: measured on 16 Ascend NPUs, every rank loaded
+    G0.5's trunk onto npu:0 and the card filled at `7.42 GiB already allocated; 14.70 MiB free`
+    out of 123 GiB -- sixteen ranks' worth on one card, reported against "NPU 0" from every rank.
+    A string that already carries an index is returned untouched, and so is a device whose module
+    torch does not expose, cannot reach, or gives no current index for (CPU, and MPS, which has
+    one device and no `current_device`).
     """
     map_location = str(map_location)
-    if map_location == "cuda" and torch.cuda.is_available():
-        return f"cuda:{torch.cuda.current_device()}"
-    return map_location
+    if ":" in map_location:
+        return map_location
+    module = accelerator_module(map_location)
+    is_available = getattr(module, "is_available", None)
+    current_device = getattr(module, "current_device", None)
+    if is_available is None or current_device is None or not is_available():
+        return map_location
+    return f"{map_location}:{current_device()}"
 
 
 def get_safe_dtype(dtype: torch.dtype, device: str | torch.device):
