@@ -43,12 +43,25 @@ if TYPE_CHECKING or _natten_available:
 
 # Device types NATTEN will actually run on. Its own backend ladder ends at `flex-fna`, which
 # `can_run_flex_attention` refuses for anything else -- an Ascend NPU included -- so the
-# fallback in neighborhood_torch is what runs there. See that module for the semantics.
+# local Cube/Torch backends handle that device. See neighborhood_torch for the semantics.
 _NATTEN_DEVICES = frozenset({"cuda", "cpu"})
 
 
 def _use_natten(x: Tensor) -> bool:
     return _natten_available and x.device.type in _NATTEN_DEVICES
+
+
+def _na3d_npu_or_torch(
+    q: Tensor, k: Tensor, v: Tensor, kernel_size: list[int], is_causal: list[bool]
+) -> Tensor:
+    if q.device.type == "npu" and os.environ.get("LEROBOT_FLUX3_NA_TRITON", "1") != "0":
+        from .flux3_neighborhood_cube import try_na3d_cube
+
+        out = try_na3d_cube(q, k, v, kernel_size, is_causal)
+        if out is not None:
+            return out
+    return na3d_torch(q, k, v, kernel_size, is_causal)
+
 
 logger = logging.getLogger(__name__)
 
@@ -400,7 +413,7 @@ class Natten3D(nn.Module):
                 attention_kwargs=_natten_attention_kwargs(q, k, v),
             )
         else:
-            out = na3d_torch(
+            out = _na3d_npu_or_torch(
                 q,
                 k,
                 v,

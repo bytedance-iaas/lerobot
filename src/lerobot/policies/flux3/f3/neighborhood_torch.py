@@ -24,7 +24,8 @@ math happens:
     RuntimeError: Can't run Flex Attention; tensor is not on a CUDA, ROCm, or CPU device: npu
 
 Nothing about the operation needs a special kernel, so this module computes the same thing
-with gather + softmax + matmul. It is the path an NPU takes; cuda and cpu keep using NATTEN.
+with gather + softmax + matmul. It is the fallback when no specialized backend can run.
+FP16/BF16 inputs are promoted for QK, softmax and PV, then rounded once on output.
 
 Semantics, checked pointwise against NATTEN 0.21.6 on CPU (max abs diff 3e-07 for na2d,
 4e-07 for na3d with a causal axis):
@@ -155,22 +156,27 @@ def neighborhood_attention_torch(
 
     s = math.prod(spatial)
     q_flat = query.reshape(b, s, heads, dim)
-    k_flat = key.reshape(b, s, heads, dim)
-    v_flat = value.reshape(b, s, heads, dim)
+    compute_dtype = torch.float32 if query.dtype in (torch.bfloat16, torch.float16) else query.dtype
+    k_flat = key.reshape(b, s, heads, dim).to(compute_dtype)
+    v_flat = value.reshape(b, s, heads, dim).to(compute_dtype)
     out = torch.empty_like(q_flat)
+    q_flat = q_flat.to(compute_dtype)
 
-    for start in range(0, s, chunk):
-        stop = min(start + chunk, s)
-        window = idx[start:stop]  # (c, K)
-        # (b, c, K, heads, dim) -- five dims, whatever the spatial rank is.
-        k_win = k_flat.index_select(1, window.reshape(-1)).unflatten(1, window.shape)
-        v_win = v_flat.index_select(1, window.reshape(-1)).unflatten(1, window.shape)
+    # An outer autocast must not downcast either einsum and round the logits
+    # or probabilities before the final output write.
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        for start in range(0, s, chunk):
+            stop = min(start + chunk, s)
+            window = idx[start:stop]  # (c, K)
+            # (b, c, K, heads, dim) -- five dims, whatever the spatial rank is.
+            k_win = k_flat.index_select(1, window.reshape(-1)).unflatten(1, window.shape)
+            v_win = v_flat.index_select(1, window.reshape(-1)).unflatten(1, window.shape)
 
-        logits = torch.einsum("bchd,bckhd->bchk", q_flat[:, start:stop], k_win) * scale
-        if valid is not None:
-            logits = logits.masked_fill(~valid[start:stop][None, :, None, :], float("-inf"))
-        probs = logits.softmax(-1).to(v_win.dtype)
-        out[:, start:stop] = torch.einsum("bchk,bckhd->bchd", probs, v_win)
+            logits = torch.einsum("bchd,bckhd->bchk", q_flat[:, start:stop], k_win) * scale
+            if valid is not None:
+                logits = logits.masked_fill(~valid[start:stop][None, :, None, :], float("-inf"))
+            probs = logits.softmax(-1)
+            out[:, start:stop] = torch.einsum("bchk,bckhd->bchd", probs, v_win)
 
     return out.reshape(b, *spatial, heads, dim)
 
