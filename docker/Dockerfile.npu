@@ -282,36 +282,6 @@ RUN py=$(python3 -c "import sys; print('cp%d%d' % sys.version_info[:2])") \
       "${TRITON_ASCEND_BASE_URL}/v${TRITON_ASCEND_VERSION}/${whl}#sha256=${TRITON_ASCEND_SHA256}" \
  && pip install --no-cache-dir pybind11 pyelftools
 
-# The hand-written Ascend C neighborhood-attention kernel, compiled into the image.
-#
-# `bisheng --asc-aicore-lang` is a CROSS compiler: `--npu-arch=dav-3510` (950PR) is satisfied
-# from the toolkit alone and never opens a device, so this builds on a CI machine with no
-# cards -- the same constraint that makes the torch_npu check below go through metadata
-# instead of an import. Verified in the running container: bisheng is clang 15.0.5 and both
-# `asc/include` and `runtime/include` are present in this CANN.
-#
-# ⚠️ This builds an artifact; it does NOT put the kernel on the training path. Measured on a
-# 950PR at the production shape, this kernel is 66.4 ms against the Triton kernel's 9.10 ms,
-# so `video_vae.py` routes neighborhood attention to Triton and never to here. It is compiled
-# because a kernel that only ever builds on one person's shell is a kernel nobody can measure,
-# and because a toolkit or flag regression should break this layer rather than someone's first
-# benchmark. See docs/flux3_neighborhood_attention_optimization.md for why it lost.
-#
-# Macros are the configuration that passed the numeric gate: STAGE 0, PHASE 3 (the full
-# kernel), STRIP 80, TILE_M 64, symmetric subcores on. VMATH 1 keeps the vector arithmetic --
-# VMATH=0 is the bandwidth probe and computes nothing.
-ARG ASCENDC_NPU_ARCH=dav-3510
-RUN set -eu; \
-    A=/usr/local/Ascend/ascend-toolkit/latest; \
-    test -x "$A/bin/bisheng" || { echo "bisheng missing from $A -- CANN layout changed" >&2; exit 1; }; \
-    d=$(python3 -c "import pathlib, lerobot.policies.flux3.f3 as m; print(pathlib.Path(m.__file__).parent / 'ascendc')"); \
-    test -f "$d/na3d_mm.cpp" || { echo "no na3d_mm.cpp under $d" >&2; exit 1; }; \
-    cd "$d"; \
-    ARCH="${ASCENDC_NPU_ARCH}" ST=0 PH=3 NV=80 TM=64 SUB2=1 VMATH=1 DB=1 BN=0 \
-      bash build.sh na3d_mm.cpp libna3dmm.so; \
-    test -s libna3dmm.so || { echo "build.sh reported success but produced no libna3dmm.so" >&2; exit 1; }; \
-    ls -la libna3dmm.so
-
 # Fail the build, not the first training run, if any of the above silently regressed.
 #
 # Autoload off for the same reason as above, which is also why torch_npu is checked through
@@ -327,9 +297,6 @@ assert u.find_spec('av') is not None, 'PyAV missing: no video decoder left';\
 assert u.find_spec('triton.backends.ascend') is not None, 'triton is installed without its ascend backend';\
 assert int(md.version('numpy').split('.')[0]) >= 2, f"numpy was downgraded to {md.version('numpy')} -- see triton-ascend --no-deps above";\
 assert all(u.find_spec(m) for m in ('gym_hil','gym_pusht','mujoco')), 'sim stack incomplete';\
-import pathlib, lerobot.policies.flux3.f3 as _f3;\
-_so = pathlib.Path(_f3.__file__).parent / 'ascendc' / 'libna3dmm.so';\
-assert _so.is_file() and _so.stat().st_size > 0, f'the Ascend C na3d kernel was not compiled into the image at {_so}';\
 import torchcodec.decoders;\
 from lerobot.utils.import_utils import get_safe_default_video_backend as b;\
 assert b() == 'torchcodec', f'torchcodec present but unloadable, probe chose {b()!r} -- see the pin above';\
