@@ -54,12 +54,34 @@ def _use_natten(x: Tensor) -> bool:
 def _na3d_npu_or_torch(
     q: Tensor, k: Tensor, v: Tensor, kernel_size: list[int], is_causal: list[bool]
 ) -> Tensor:
-    if q.device.type == "npu" and os.environ.get("LEROBOT_FLUX3_NA_TRITON", "1") != "0":
-        from .flux3_neighborhood_cube import try_na3d_cube
+    # Three implementations, narrowest first. Each returns None for what it does not
+    # cover, so the order is the preference order.
+    if q.device.type == "npu":
+        # TileLang covers W=128 only -- one of the five shapes a pusht step issues,
+        # carrying 18.0% of the na3d time -- but on that shape it is 28.1% faster
+        # end to end than the Triton kernel: p50 10.89 ms against 15.27, 100/100,
+        # 95% interval [-4.354, -4.242] ms, with every layout conversion included
+        # and equal precision (3.7342e-03 for both on 600 sampled production tokens
+        # against the torch reference).
+        #
+        # Calling it is not free and that is why the figure above is end to end: its
+        # operands are rank-2 head-major where these are head-minor, so three inputs
+        # are copied in and the fp32 output copied back. That traffic measured
+        # 1.72 ms of the 6.02 ms the kernel itself saves -- an estimate from
+        # bandwidth alone put it at 1.07 ms, 38% low, which is the margin that would
+        # have decided this wrong on a narrower win.
+        if os.environ.get("LEROBOT_FLUX3_NA_TILELANG", "1") != "0":
+            from .flux3_neighborhood_tilelang import try_na3d_tilelang
 
-        out = try_na3d_cube(q, k, v, kernel_size, is_causal)
-        if out is not None:
-            return out
+            out = try_na3d_tilelang(q, k, v, kernel_size, is_causal)
+            if out is not None:
+                return out
+        if os.environ.get("LEROBOT_FLUX3_NA_TRITON", "1") != "0":
+            from .flux3_neighborhood_cube import try_na3d_cube
+
+            out = try_na3d_cube(q, k, v, kernel_size, is_causal)
+            if out is not None:
+                return out
     return na3d_torch(q, k, v, kernel_size, is_causal)
 
 
