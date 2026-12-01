@@ -364,7 +364,8 @@ assert u.find_spec('triton.backends.ascend') is not None, 'triton is installed w
 tl = u.find_spec('tilelang');\
 assert tl is not None, 'tilelang missing: the flux3 na3d kernel has no compiler';\
 assert list(pathlib.Path(list(tl.submodule_search_locations)[0]).glob('lib/libtilelang.so')), 'tilelang is installed without its native library -- the CMake step produced no tilelang/lib/libtilelang.so';\
-assert int(md.version('numpy').split('.')[0]) >= 2, f"numpy was downgraded to {md.version('numpy')} -- see triton-ascend --no-deps above";\
+nv = md.version('numpy');\
+assert int(nv.split('.')[0]) >= 2, f'numpy was downgraded to {nv} -- see triton-ascend --no-deps above';\
 assert all(u.find_spec(m) for m in ('gym_hil','gym_pusht','mujoco')), 'sim stack incomplete';\
 import torchcodec.decoders;\
 from lerobot.utils.import_utils import get_safe_default_video_backend as b;\
