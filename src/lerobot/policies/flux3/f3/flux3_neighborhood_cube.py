@@ -182,13 +182,33 @@ def try_na3d_cube(
     # even when reached, and the C kernel loses by 4.9x while doing the same reduced
     # arithmetic. Geometry was never what separated them. What separates them is that
     # this kernel keeps every score in one core's registers, while the C kernel splits
-    # the matmul (AIC) from the softmax (AIV) across two cores that can only hand data
-    # over through GM -- dav-3510's Fixpipe reaches L0C->L1 and L0C->GM but has no
-    # L0C->UB, so the round trip is structural, not a coding choice. Decomposed, the C
-    # kernel spends 12% of its time in QK, 12% in PV, 23% in GM traffic and 54% in
-    # vector arithmetic whose cost is bound by instruction COUNT: giving the band form
-    # 16x less GM traffic bought 1.5 ms, and pinning the score read L2-resident bought
-    # 0.02 ms.
+    # the matmul (AIC) from the softmax (AIV) across two cores and handed the scores
+    # over through GM. Decomposed, the C kernel spends 12% of its time in QK, 12% in
+    # PV, 23% in GM traffic and 54% in vector arithmetic whose cost is bound by
+    # instruction COUNT: giving the band form 16x less GM traffic bought 1.5 ms, and
+    # pinning the score read L2-resident bought 0.02 ms.
+    #
+    # This comment used to say the GM round trip was structural because dav-3510's
+    # Fixpipe "has no L0C->UB". That is wrong, and a TileLang kernel in
+    # policies/flux3/f3/tl/na3d.py disproves it on this device: `T.dual_copy` does
+    # L0C->UB as one hardware dual-destination copy and UB->L1 with an automatic
+    # ND-to-NZ conversion, so the scores never reach GM. The GM round trip was a limit
+    # of that one C kernel, not of the hardware.
+    #
+    # That kernel is also faster than this one: 9.41 ms against 15.47, 39.1% (one
+    # rotating interleaved 100-round run, paired 100/100, 95% CI [+5.99, +6.10] ms,
+    # both arms gated against the torch reference first). Its advantage is NOT the
+    # pass count, which is the easy thing to believe because it does 1154 GFLOP to
+    # this kernel's 1731. Porting THIS kernel to an online softmax was measured too:
+    # it lands at 14.01 ms, only 9.2% faster, because per-pass efficiency drops from
+    # 111.9 to 82.4 TFLOP/s -- rescaling a [128,64] fp32 accumulator and the
+    # denominator by alpha on every slice costs about what the saved matmul was
+    # worth. The 39.1% is software pipelining and data movement instead:
+    # `enable_offset` alone is 1.56x, L0A/L0B operand staging 1.10x, the `vsstb` NZ
+    # store 1.016x. Triton has no knob that substitutes: num_stages 1-4, omitting it
+    # (the only way to reach NPUOptions' multibuffer=True default), multibuffer
+    # True/False, enable_preload and num_warps 1/2/4 -- 11 working configs per kernel,
+    # all within 0.8%, and multibuffer_mode does not compile.
     #
     # Do not reintroduce a narrow-strip variant on the strength of the FLOP count alone.
     tensors = (query, key, value)

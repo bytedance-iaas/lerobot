@@ -518,6 +518,13 @@ ignore = [
 "__init__.py" = ["F401", "F403", "E402", "D104"]
 # E402: conditional-import guards (TYPE_CHECKING / is_package_available) must precede the imports they protect
 "src/lerobot/scripts/convert_dataset_v21_to_v30.py" = ["E402"]
+# The TileLang na3d kernel and its driver name tensors after the operator's own algebra --
+# Q, K, V, O, MASK, SCALE, M, D, ROWS -- exactly as the Triton kernel beside them in
+# flux3_neighborhood_cube.py does, and as the upstream TileLang example this kernel was
+# derived from (examples/ascend/flash_attention/core.py) does. N812 is TileLang's own import
+# convention, `import tilelang.language as T`, used verbatim in every one of its examples.
+# Renaming these would make the kernel unreadable against the reference it must be compared to.
+"src/lerobot/policies/flux3/f3/tl/*.py" = ["E741", "N803", "N806", "N812"]
 
 # D (pydocstyle) is enabled globally, but only holds for code that has been converted to the docstring
 # standard in docs/source/writing_docstrings.mdx. Every module below is still on the old style; each entry
