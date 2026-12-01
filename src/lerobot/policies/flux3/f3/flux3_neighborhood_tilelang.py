@@ -41,16 +41,32 @@ except ImportError:
 
 from .tl.na3d import HEAD_DIM, WINDOW
 
-# The widths the kernel compiles for, from the shape algebra in tl/na3d.py: a
-# score row must be a whole number of fp32 SIMD registers (W % 64 == 0) and at
-# most two of them (W <= 128). W=128 uses the vsstb NZ store, W=64 the general
-# PK store -- measured bit-identical to each other at W=128 (max|diff| 0.0).
+# Two kernels, picked by width, because one structure does not serve both ends
+# of the shape range.
 #
-# These are the VAE's two widest na3d shapes: (1,45,64,128,4,64) and
-# (1,45,32,64,8,64), together 40.5% of the operator's time per training step.
-# The remaining three are W=32 and W=16, which need a different structure
-# (folding the 25 slices into the matmul's N dimension) and still go to Triton.
-TILELANG_WIDTHS = (64, 128)
+# tl/na3d.py walks the 25 (ct, ch) slices one at a time. Its shape algebra wants
+# a score row to be a whole number of fp32 SIMD registers (W % 64 == 0) and at
+# most two of them (W <= 128): W=128 takes the vsstb NZ store, W=64 the general
+# PK store, measured bit-identical to each other at W=128 (max|diff| 0.0).
+# One slice at a time is fine when the matmul is [128,64] x [64,128]; at W=16 it
+# is [16,64] x [64,16], one fractal each way, and Triton gets 7.1 TFLOP/s on it.
+#
+# tl/na3d_fold.py folds the five slices that share a ct into one [16,64] x [64,80]
+# matmul instead. Measured against the production Triton kernel, same inputs,
+# paired 60/60 both shapes:
+#
+#   (1,23,8,16,32,64)  x72/step   0.4370 vs 1.8908 ms   4.33x    100.4 ms/step
+#   (1,45,8,16,32,64)  x8/step    0.8381 vs 4.0885 ms   4.88x     25.3 ms/step
+#
+# Of that 4.33x, 1.5x is Triton doing a third matmul (its exact prepass maximum)
+# and 2.85x is the folded shape: 7.1 -> 20.2 TFLOP/s on the work actually done.
+#
+# Together the three widths are 120 of the 184 na3d calls per training step and
+# 61.5% of the operator's time. W=32 is the one left, and it needs the folded
+# kernel's second probability register before it can use it.
+TILELANG_WIDTHS = (16, 64, 128)
+# Widths served by the folded kernel rather than the slice-at-a-time one.
+_FOLD_WIDTHS = (16,)
 # SCALE is baked in as D**-0.5 at compile time, so a caller-supplied scale that
 # differs cannot be honoured.
 TILELANG_SCALE = HEAD_DIM**-0.5
@@ -58,6 +74,10 @@ TILELANG_SCALE = HEAD_DIM**-0.5
 
 @lru_cache(maxsize=8)
 def _compiled(t_len: int, h_len: int, w_len: int, heads: int):
+    if w_len in _FOLD_WIDTHS:
+        from .tl.na3d_fold import build as build_fold
+
+        return build_fold(t_len, h_len, w_len, heads)
     from .tl.na3d import build
 
     return build(t_len, h_len, w_len, heads)
@@ -65,9 +85,20 @@ def _compiled(t_len: int, h_len: int, w_len: int, heads: int):
 
 @lru_cache(maxsize=8)
 def _band_mask(w_len: int, device_index: int) -> Tensor:
+    """The additive mask the chosen kernel takes.
+
+    The two kernels want different shapes -- [W, W] for the slice-at-a-time one,
+    [W, NPAD] with the band tiled over the group's five slices for the folded one
+    -- so this follows the same width split as `_compiled`.
+    """
+    dev = torch.device("npu", device_index)
+    if w_len in _FOLD_WIDTHS:
+        from .tl.na3d_fold import band_mask_fold
+
+        return band_mask_fold(w_len).to(dev)
     from .tl.na3d import band_mask
 
-    return band_mask(w_len).to(torch.device("npu", device_index))
+    return band_mask(w_len).to(dev)
 
 
 def try_na3d_tilelang(
