@@ -41,8 +41,16 @@ except ImportError:
 
 from .tl.na3d import HEAD_DIM, WINDOW
 
-# The only width the kernel compiles for; see the asserts in tl/na3d.py.
-TILELANG_WIDTH = 128
+# The widths the kernel compiles for, from the shape algebra in tl/na3d.py: a
+# score row must be a whole number of fp32 SIMD registers (W % 64 == 0) and at
+# most two of them (W <= 128). W=128 uses the vsstb NZ store, W=64 the general
+# PK store -- measured bit-identical to each other at W=128 (max|diff| 0.0).
+#
+# These are the VAE's two widest na3d shapes: (1,45,64,128,4,64) and
+# (1,45,32,64,8,64), together 40.5% of the operator's time per training step.
+# The remaining three are W=32 and W=16, which need a different structure
+# (folding the 25 slices into the matmul's N dimension) and still go to Triton.
+TILELANG_WIDTHS = (64, 128)
 # SCALE is baked in as D**-0.5 at compile time, so a caller-supplied scale that
 # differs cannot be honoured.
 TILELANG_SCALE = HEAD_DIM**-0.5
@@ -79,7 +87,7 @@ def try_na3d_tilelang(
         or query.ndim != 6
         or query.shape[0] != 1
         or query.shape[-1] != HEAD_DIM
-        or query.shape[3] != TILELANG_WIDTH
+        or query.shape[3] not in TILELANG_WIDTHS
         or tuple(kernel_size) != (WINDOW, WINDOW, WINDOW)
         or tuple(is_causal or ()) != (True, False, False)
         or (scale is not None and scale != TILELANG_SCALE)

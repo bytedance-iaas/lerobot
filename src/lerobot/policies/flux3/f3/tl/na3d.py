@@ -101,6 +101,7 @@ def na3d(
     dtype: str = "bfloat16",
     out_dtype: str = "float32",
     num_stages: int = 2,
+    nz_store: bool | None = None,
 ):
     """Build the kernel. The four shape arguments are compile-time constants."""
     assert h_len >= WINDOW and w_len >= WINDOW, "the window clamps with H-5 / W-5"
@@ -122,11 +123,33 @@ def na3d(
     # dual_copy's L0C->UB M-split gives each of the two AIVs half the rows.
     ROWS = M // 2
     SCALE = D**-0.5
-    # The SIMD softmax packs a score row into exactly two fp32 registers and
-    # merges all row maxima in one, which pins this kernel to W == 128. Relaxing
-    # it is the open item that would let it take the VAE's other four shapes.
-    assert M == 2 * VL, "the SIMD path packs a score row into exactly two fp32 registers"
-    assert ROWS == VL, "the SIMD path merges all row maxima in one register"
+    # A score row is REGS whole fp32 registers; the row-wise vectors (m, l, alpha,
+    # row_sum) are one register with ROWS of its VL lanes live. W == 128 gives
+    # REGS == 2 and ROWS == VL, W == 64 gives REGS == 1 and ROWS == VL // 2.
+    assert M % VL == 0, f"a score row must be whole fp32 registers, got M={M}"
+    REGS = M // VL
+    assert ROWS <= VL, f"the row vectors must fit one register, got ROWS={ROWS} > VL={VL}"
+    # Both SIMD bodies below are written out per REGS rather than looped, because a
+    # traced `for c in range(REGS)` would give a Var that cannot index a Python list.
+    assert REGS in (1, 2), f"only one or two registers per score row are written, got {REGS}"
+    # Two ways to hand the probabilities to the second GEMM.
+    #
+    # The vsstb path writes them straight into NZ layout, but it merges two bf16
+    # half-registers with vor into a uint16x128 and its stride operand counts 128
+    # columns, so it is M == 128 only. Upstream core.py pins head_dim to 128 for
+    # exactly this reason ("hardwired to D == 128 ... until the path is generalized").
+    #
+    # The PK path converts a whole fp32 register and stores it as 64 contiguous
+    # bf16 with dist="PK_B32", the pattern deepgemm/kernels/epilogue.py uses. It
+    # works at any REGS. Note it does NOT pass `part`: that selector is PART_EVEN /
+    # PART_ODD, an interleave position, which is why core.py converts its even and
+    # odd halves separately and ors them back together. Using part on a contiguous
+    # row would scatter it to every other lane -- values all present, columns wrong.
+    #
+    # Giving up NZ costs 1.6%, measured, bit-identical (see p_ub below).
+    if nz_store is None:
+        nz_store = REGS == 2 and ROWS == VL
+    assert not nz_store or (REGS == 2 and ROWS == VL), "the NZ store needs M == 128"
 
     @T.prim_func
     def main(
@@ -173,15 +196,20 @@ def na3d(
             # conflates the three. Here BC == M == 128 and D is 64, and the
             # result is bit-identical to the plain ND store (max|diff| exactly
             # 0.0) while being 1.6% faster.
-            p_ub = T.alloc_shared((ROWS + 1, M), dtype)
-            T.annotate_layout({p_ub: make_ascend_compact_nz_layout(p_ub)})
+            p_ub = T.alloc_shared(((ROWS + 1) if nz_store else ROWS, M), dtype)
+            if nz_store:
+                T.annotate_layout({p_ub: make_ascend_compact_nz_layout(p_ub)})
             o_tmp_ub = T.alloc_shared((ROWS, D), "float32")
             o_ub = T.alloc_shared((ROWS, D), "float32")
-            m_ub = T.alloc_shared((ROWS,), "float32")
-            l_ub = T.alloc_shared((ROWS,), "float32")
-            alpha_ub = T.alloc_shared((ROWS,), "float32")
-            old_m_ub = T.alloc_shared((ROWS,), "float32")
-            row_sum_ub = T.alloc_shared((ROWS,), "float32")
+            # VL lanes, not ROWS: every read of these is a whole-register "NORM"
+            # load, so at ROWS < VL the tail must exist. It is initialised to the
+            # same neutral values as the live lanes (NEG for the maximum, 0 for the
+            # denominator), so the register-wide max / mul / add leave it inert.
+            m_ub = T.alloc_shared((VL,), "float32")
+            l_ub = T.alloc_shared((VL,), "float32")
+            alpha_ub = T.alloc_shared((VL,), "float32")
+            old_m_ub = T.alloc_shared((VL,), "float32")
+            row_sum_ub = T.alloc_shared((VL,), "float32")
             mask_ub = T.alloc_shared((ROWS, M), "float32")
 
             # This AIV's half of the mask, read once for the whole kernel.
@@ -242,7 +270,8 @@ def na3d(
                         full = S.pset(32, "PAT_ALL")
                         one = S.pset(32, "PAT_VL1")
                         b16 = S.pset(16, "PAT_VL128")
-                        dst_nz = S.make_ubuf_ptr(T.access_ptr(p_ub[0, 0], "w", ROWS + 1, M), dtype)
+                        if nz_store:
+                            dst_nz = S.make_ubuf_ptr(T.access_ptr(p_ub[0, 0], "w", ROWS + 1, M), dtype)
 
                         # The whole slice is dead past the causal bound. Added as a scalar
                         # rather than skipped: a guard inside T.Pipelined would make the
@@ -254,23 +283,40 @@ def na3d(
                         S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), full, "NORM_B32")
 
                         for r in range(ROWS):
-                            a0 = S.vadd(
-                                S.vadds(
-                                    S.vmuls(S.vld(s_ub[r, 0], "NORM"), T.float32(SCALE), full), dead, full
-                                ),
-                                S.vld(mask_ub[r, 0], "NORM"),
-                                full,
-                            )
-                            a1 = S.vadd(
-                                S.vadds(
-                                    S.vmuls(S.vld(s_ub[r, VL], "NORM"), T.float32(SCALE), full), dead, full
-                                ),
-                                S.vld(mask_ub[r, VL], "NORM"),
-                                full,
-                            )
-                            S.vsts(s_ub[r, 0], a0, full, "NORM_B32")
-                            S.vsts(s_ub[r, VL], a1, full, "NORM_B32")
-                            S.vsts(m_ub[r], S.vcmax(S.vmax(a0, a1, full), full), one, "ONEPT_B32")
+                            if REGS == 2:
+                                a0 = S.vadd(
+                                    S.vadds(
+                                        S.vmuls(S.vld(s_ub[r, 0], "NORM"), T.float32(SCALE), full),
+                                        dead,
+                                        full,
+                                    ),
+                                    S.vld(mask_ub[r, 0], "NORM"),
+                                    full,
+                                )
+                                a1 = S.vadd(
+                                    S.vadds(
+                                        S.vmuls(S.vld(s_ub[r, VL], "NORM"), T.float32(SCALE), full),
+                                        dead,
+                                        full,
+                                    ),
+                                    S.vld(mask_ub[r, VL], "NORM"),
+                                    full,
+                                )
+                                S.vsts(s_ub[r, 0], a0, full, "NORM_B32")
+                                S.vsts(s_ub[r, VL], a1, full, "NORM_B32")
+                                S.vsts(m_ub[r], S.vcmax(S.vmax(a0, a1, full), full), one, "ONEPT_B32")
+                            else:
+                                a0 = S.vadd(
+                                    S.vadds(
+                                        S.vmuls(S.vld(s_ub[r, 0], "NORM"), T.float32(SCALE), full),
+                                        dead,
+                                        full,
+                                    ),
+                                    S.vld(mask_ub[r, 0], "NORM"),
+                                    full,
+                                )
+                                S.vsts(s_ub[r, 0], a0, full, "NORM_B32")
+                                S.vsts(m_ub[r], S.vcmax(a0, full), one, "ONEPT_B32")
 
                         S.mem_bar("VST_VLD")
                         S.vsts(
@@ -281,26 +327,61 @@ def na3d(
                         )
                         S.mem_bar("VST_VLD")
 
-                        for r in range(ROWS):
-                            mb = S.vld(m_ub[r], "BRC_B32")
-                            ev, od = S.vld2(s_ub[r, 0], "DINTLV_B32")
-                            e_ev = S.vexpdif(ev, mb, full)
-                            e_od = S.vexpdif(od, mb, full)
-                            S.vsts(row_sum_ub[r], S.vcadd(S.vadd(e_ev, e_od, full), full), one, "ONEPT_B32")
-                            merged = S.vor(
-                                T.reinterpret(S.vcvt(e_ev, dtype, full, sat=False, part=0), "uint16x128"),
-                                T.reinterpret(S.vcvt(e_od, dtype, full, sat=False, part=1), "uint16x128"),
-                                b16,
-                            )
-                            # update=True advances the pointer, so rows must be
-                            # written in order -- this loop is sequential.
-                            dst_nz = S.vsstb(
-                                T.reinterpret(merged, "bfloat16x128"),
-                                dst_nz,
-                                T.int32(((ROWS + 1) << 16) | 1),
-                                b16,
-                                update=True,
-                            )
+                        if nz_store:
+                            for r in range(ROWS):
+                                mb = S.vld(m_ub[r], "BRC_B32")
+                                ev, od = S.vld2(s_ub[r, 0], "DINTLV_B32")
+                                e_ev = S.vexpdif(ev, mb, full)
+                                e_od = S.vexpdif(od, mb, full)
+                                S.vsts(
+                                    row_sum_ub[r],
+                                    S.vcadd(S.vadd(e_ev, e_od, full), full),
+                                    one,
+                                    "ONEPT_B32",
+                                )
+                                merged = S.vor(
+                                    T.reinterpret(S.vcvt(e_ev, dtype, full, sat=False, part=0), "uint16x128"),
+                                    T.reinterpret(S.vcvt(e_od, dtype, full, sat=False, part=1), "uint16x128"),
+                                    b16,
+                                )
+                                # update=True advances the pointer, so rows must be
+                                # written in order -- this loop is sequential.
+                                dst_nz = S.vsstb(
+                                    T.reinterpret(merged, "bfloat16x128"),
+                                    dst_nz,
+                                    T.int32(((ROWS + 1) << 16) | 1),
+                                    b16,
+                                    update=True,
+                                )
+                        else:
+                            # The general path. exp against the broadcast row maximum,
+                            # then store the whole register as contiguous bf16 with
+                            # dist="PK_B32" -- the deepgemm/kernels/epilogue.py pattern.
+                            # No vld2, no part, no vor, so no 128-column assumption.
+                            #
+                            # `part` is deliberately absent: it selects PART_EVEN /
+                            # PART_ODD, an interleave position, which is why the NZ path
+                            # above converts its even and odd halves separately and ors
+                            # them back. Passing part=0 for a contiguous row would
+                            # scatter it to every other lane -- all the values present,
+                            # every column in the wrong place.
+                            for r in range(ROWS):
+                                mb = S.vld(m_ub[r], "BRC_B32")
+                                if REGS == 2:
+                                    e0 = S.vexpdif(S.vld(s_ub[r, 0], "NORM"), mb, full)
+                                    e1 = S.vexpdif(S.vld(s_ub[r, VL], "NORM"), mb, full)
+                                    S.vsts(p_ub[r, 0], S.vcvt(e0, dtype, sat=False), full, "PK_B32")
+                                    S.vsts(p_ub[r, VL], S.vcvt(e1, dtype, sat=False), full, "PK_B32")
+                                    S.vsts(
+                                        row_sum_ub[r],
+                                        S.vcadd(S.vadd(e0, e1, full), full),
+                                        one,
+                                        "ONEPT_B32",
+                                    )
+                                else:
+                                    e0 = S.vexpdif(S.vld(s_ub[r, 0], "NORM"), mb, full)
+                                    S.vsts(p_ub[r, 0], S.vcvt(e0, dtype, sat=False), full, "PK_B32")
+                                    S.vsts(row_sum_ub[r], S.vcadd(e0, full), one, "ONEPT_B32")
 
                         S.mem_bar("VST_VLD")
                         alpha_reg = S.vexpdif(S.vld(old_m_ub[0], "NORM"), S.vld(m_ub[0], "NORM"), full)
