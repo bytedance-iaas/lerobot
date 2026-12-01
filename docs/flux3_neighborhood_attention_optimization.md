@@ -710,9 +710,33 @@ DataCopyPadL12GMImpl -> ReportNotSupport("from L1 Buffer(A1/B1/C1) to GM")
   模式 `Expert + 核间流水线`,API `T.gemm_v0/v1/mma` + `T.tile.*`,同步
   `T.set_cross_flag / T.wait_cross_flag`,内存 `GM→L1→L0A/L0B→L0C→UB→GM`,
   **flash attention 被点名为典型融合例子**。
-- **但对本算子有一个缺口**:`L1 → UB` 不在它支持的搬运路径表里(表里有 `UB → L1`、`UB → UB`、
-  `L0C → GM`,没有 `L1 → UB`),而那是分数从 Cube 到向量核**不碰 GM** 的那一跳。
-  这一跳我今晚在 Ascend C 里实测逐位正确。
-- 所以 TileLang 的价值不在"它能表达 Ascend C 表达不了的",而在**写同样的东西便宜一个量级**:
-  tiling、L0 暂存、Fixpipe、流水线由编译器管,而这些正是本文 §4 里一半错误的来源。
+- ⚠️ **第二次判断错在这里,而且错得更要紧**:我说过"`L1 → UB` 不在它支持的搬运路径表里,
+  所以 TileLang 的价值只是写起来便宜"。那张表来自 model-agent 的
+  `tilelang-api-best-practices/references/api-kernel-memory.md`,而 **tilelang 仓库自带的
+  `.agents/skills/tilelang-ascend/SKILL.md` 列的是另一套**,§6.2 `T.dual_copy` 的路径表里有:
+
+  | 路径 | 原文 |
+  |-|-|
+  | **L0C→UB** | "Hardware dual-destination copy";M-split 把 `[M,N]` 按行劈给两个 AIV |
+  | **UB→L1** | "ND-to-NZ conversion is automatic via InsertNd2Nz pass" |
+
+  而 `examples/ascend/flash_attention/core.py` 就是这么写的 —— 下面这段是原文结构:
+
+  ```
+  T.gemm(qk_a_l0, qk_b_l0, qk_acc_l0c, transpose_B=True, clear_accum=True)
+  T.dual_copy(qk_acc_l0c, S_ub[0:ROWS, 0:BC])      # L0C -> UB   分数不碰 GM
+  with T.SimdVF(latency=735):  ... 在线 softmax ...
+  T.dual_copy(P_nz_ub[0:ROWS, 0:BC], P_shared[0:BR, 0:BC])   # UB -> L1   权重不碰 GM
+  T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
+  T.dual_copy(pv_acc_l0c, O_tmp_ub[0:ROWS, 0:D])   # L0C -> UB
+  ```
+
+  **这正是 §10.5 里被对齐墙挡住的那个结构。** 并且 §6.1 的 padded GM→UB 原文写着
+  "Ordinary GM→UB DMA supports byte-granular rows with independent source/destination
+  pitches; **non-32B rows do not by themselves require padding**",配 `pad_value=` 填 NEG
+  —— 也就是带状提取要的东西。另有 `T.alloc_reducer(op="max"/"sum")` 对应带状的两次归约,
+  `T.set_atomic("add")` 对应 PV 的原子累加。
+- 所以结论要改写:TileLang 的价值**既**在便宜一个量级(tiling、L0 暂存、Fixpipe、流水线
+  由编译器管,而这些正是本文 §4 里一半错误的来源),**也**在它能表达 Ascend C 这边没做出来的
+  那个结构。两次判断错都是同一个毛病:**拿一份二手的能力表当硬事实,没去读上游自己的文档和实例。**
 
