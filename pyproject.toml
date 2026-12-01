@@ -677,6 +677,18 @@ enable_error_code = [
 module = ["lerobot.rl.*", "lerobot.policies.molmoact2.molmoact2_hf_model.*"]
 ignore_errors = true
 
+# The TileLang na3d kernel's prim_func annotations ARE its buffer declarations:
+# `Q: T.Tensor((ROWS_GM, D), dtype)` is a call that TileLang's own get_type_hints
+# evaluates to build the buffer. mypy reads it as an annotation and reports
+# valid-type, suggesting `T.Tensor[...]`; taking that suggestion would stop the
+# kernel compiling. There is no form that satisfies both, so this module opts out of
+# valid-type ONLY -- `ignore_errors = true` would have silenced every real type error
+# in the kernel too, which a positive control confirmed (an injected `GATE: int =
+# "not a number"` went unreported).
+[[tool.mypy.overrides]]
+module = ["lerobot.policies.flux3.f3.tl.*"]
+disable_error_code = ["valid-type"]
+
 # ZeroMQ's public stubs re-export names from Python modules. Follow those modules
 # to retain their types instead of treating the re-exported names as missing.
 [[tool.mypy.overrides]]
