@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import os
 from functools import lru_cache
 
 import torch
@@ -114,85 +113,6 @@ if triton is not None:
             tl.store(O + (token[:, None] * HEADS + head) * 64 + d[None, :], o)
 
 
-    @triton.jit
-    def _cube_attention_strip(
-        Q, K, V, O,
-        T: tl.constexpr, H: tl.constexpr, W: tl.constexpr, HEADS: tl.constexpr,
-        LAYOUT: tl.constexpr, CORES: tl.constexpr, M: tl.constexpr,
-        SCALE: tl.constexpr,
-    ):
-        """Same attention, but the KV span is only the columns a 64-row Q tile needs.
-
-        A Q tile of M rows reads columns [w-2, w+M+2) and nothing else: M + ks - 1 = 68
-        for M=64, which the hardware wants padded to a multiple of 16, so 80. The
-        sibling kernel loads the whole width row (W=128) instead, because a Triton
-        block has to be a power of two and 80 is not one. Here it is two blocks,
-        64 + 16 -- both at or above the 16 that tl.dot accepts as a minimum.
-
-        Cube work per item therefore drops from 128 to 80 columns, 1.6x, and that
-        ratio is the one structural advantage an Ascend C kernel holds over this one
-        (there STRIP=80 is just a loop bound). This kernel exists to measure whether
-        the advantage is reachable from Triton before anyone writes C to chase it:
-        measured side by side, the C kernel already does 755 GFLOP against this
-        family's 1208, and still takes 69.04 ms against 15.20 -- so the geometry was
-        never what separated them.
-        """
-        GROUPS: tl.constexpr = W // M
-        ITEMS: tl.constexpr = T * H * GROUPS * HEADS
-        i = tl.arange(0, M)
-        ba = tl.arange(0, 64)
-        bb = tl.arange(0, 16)
-        d = tl.arange(0, 64)
-        for item in range(tl.program_id(0), ITEMS, CORES):
-            head = item % HEADS
-            w = item // HEADS % GROUPS * M
-            h = item // (HEADS * GROUPS) % H
-            t = item // (HEADS * GROUPS * H)
-            rows = w + i
-            token = (t * H + h) * W + rows
-            q = tl.load(Q + token[:, None] * LAYOUT[0] + head * LAYOUT[1] + d[None, :])
-            row_start = tl.minimum(tl.maximum(rows - 2, 0), W - 5)
-            # `first` is a scalar, so `first + arange` keeps the address affine in the
-            # block index and the K/V loads stay strided block moves on MTE rather
-            # than becoming per-element predicated gathers.
-            first = tl.minimum(tl.maximum(w - 2, 0), W - 80)
-            ca = first + ba
-            cb = first + 64 + bb
-            h0 = tl.minimum(tl.maximum(h - 2, 0), H - 5)
-            t0 = tl.maximum(0, t - 4)
-            va = (ca[None, :] >= row_start[:, None]) & (ca[None, :] < row_start[:, None] + 5)
-            vb = (cb[None, :] >= row_start[:, None]) & (cb[None, :] < row_start[:, None] + 5)
-            shift = tl.full((M,), float('-inf'), tl.float32)
-            for ct in range(t0, t + 1):
-                for ch in range(0, 5):
-                    cbase = ((ct * H + (h0 + ch)) * W) * LAYOUT[2] + head * LAYOUT[3]
-                    cka = tl.load(K + cbase + ca[None, :] * LAYOUT[2] + d[:, None])
-                    ckb = tl.load(K + cbase + cb[None, :] * LAYOUT[2] + d[:, None])
-                    csa = tl.dot(q, cka, out_dtype=tl.float32) * SCALE
-                    csb = tl.dot(q, ckb, out_dtype=tl.float32) * SCALE
-                    shift = tl.maximum(shift, tl.max(tl.where(va, csa, float('-inf')), 1))
-                    shift = tl.maximum(shift, tl.max(tl.where(vb, csb, float('-inf')), 1))
-            denom = tl.full((M,), 0.0, tl.float32)
-            o = tl.full((M, 64), 0.0, tl.float32)
-            for kt in range(t0, t + 1):
-                for kh in range(0, 5):
-                    base = ((kt * H + (h0 + kh)) * W) * LAYOUT[2] + head * LAYOUT[3]
-                    kka = tl.load(K + base + ca[None, :] * LAYOUT[2] + d[:, None])
-                    kkb = tl.load(K + base + cb[None, :] * LAYOUT[2] + d[:, None])
-                    sa = tl.dot(q, kka, out_dtype=tl.float32) * SCALE
-                    sb = tl.dot(q, kkb, out_dtype=tl.float32) * SCALE
-                    wa = tl.exp(tl.where(va, sa, float('-inf')) - shift[:, None])
-                    wb = tl.exp(tl.where(vb, sb, float('-inf')) - shift[:, None])
-                    denom = denom + tl.sum(wa, 1) + tl.sum(wb, 1)
-                    vbase = ((kt * H + (h0 + kh)) * W) * LAYOUT[4] + head * LAYOUT[5]
-                    vva = tl.load(V + vbase + ca[:, None] * LAYOUT[4] + d[None, :])
-                    vvb = tl.load(V + vbase + cb[:, None] * LAYOUT[4] + d[None, :])
-                    o = o + tl.dot(wa.to(V.dtype.element_ty), vva, out_dtype=tl.float32)
-                    o = o + tl.dot(wb.to(V.dtype.element_ty), vvb, out_dtype=tl.float32)
-            o = o / denom[:, None]
-            tl.store(O + (token[:, None] * HEADS + head) * 64 + d[None, :], o)
-
-
 @lru_cache(maxsize=16)
 def _cube_available(device: torch.device) -> bool:
     if triton is None:
@@ -244,16 +164,33 @@ def try_na3d_cube(
     # 13.95 ms at M=W, same 7.69e-03 error. The score tile grows to W x W, which
     # is 64 KB of FP32 at W=128 and still fits local memory.
     m = w_len
-    # The 80-column strip needs W a multiple of M=64 and at least the strip itself.
-    # Off by default: this is a measurement of whether Triton can reach the Ascend C
-    # kernel's geometry, not yet a production default.
-    strip = (
-        os.environ.get("LEROBOT_FLUX3_NA_STRIP", "0") != "0"
-        and w_len % 64 == 0
-        and w_len >= 80
-    )
-    if strip:
-        m = 64
+    # There used to be a second kernel here, reachable with LEROBOT_FLUX3_NA_STRIP=1,
+    # that narrowed the KV span to the 68 -> 80 columns a 64-row Q tile actually needs
+    # instead of loading the whole W=128 row: 1.6x less Cube work, built as two blocks
+    # of 64 + 16 because a Triton block must be a power of two and 80 is not one.
+    #
+    # It is gone, and the measurement it existed to make is the reason to keep reading.
+    # That 1.6x geometric advantage is the ONLY structural edge an Ascend C kernel holds
+    # over this one, and the strip kernel was written to find out whether chasing it was
+    # worth a hand-written C kernel. Measured side by side at (1,45,64,128,4,64):
+    #
+    #   this kernel, whole row (M=W)   1208 GFLOP   13.95 ms
+    #   the strip kernel (M=64, 80col)  755 GFLOP   15.20 ms   <- less work, SLOWER
+    #   the Ascend C kernel             755 GFLOP   69.04 ms
+    #
+    # So the narrow geometry is not merely unreachable from Triton -- it does not pay
+    # even when reached, and the C kernel loses by 4.9x while doing the same reduced
+    # arithmetic. Geometry was never what separated them. What separates them is that
+    # this kernel keeps every score in one core's registers, while the C kernel splits
+    # the matmul (AIC) from the softmax (AIV) across two cores that can only hand data
+    # over through GM -- dav-3510's Fixpipe reaches L0C->L1 and L0C->GM but has no
+    # L0C->UB, so the round trip is structural, not a coding choice. Decomposed, the C
+    # kernel spends 12% of its time in QK, 12% in PV, 23% in GM traffic and 54% in
+    # vector arithmetic whose cost is bound by instruction COUNT: giving the band form
+    # 16x less GM traffic bought 1.5 ms, and pinning the score read L2-resident bought
+    # 0.02 ms.
+    #
+    # Do not reintroduce a narrow-strip variant on the strength of the FLOP count alone.
     tensors = (query, key, value)
     if any(
         x.device != query.device or x.shape != query.shape or x.dtype != query.dtype or x.stride(-1) != 1
@@ -269,8 +206,7 @@ def try_na3d_cube(
     layout = tuple(s for x in flat for s in x.stride()[1:3])
     with torch.npu.device(query.device):
         out = torch.empty_like(query, memory_format=torch.contiguous_format)
-        kern = _cube_attention_strip if strip else _cube_attention
-        kern[(CUBE_CORES,)](
+        _cube_attention[(CUBE_CORES,)](
             *flat, out,
             t_len, h_len, w_len, heads, layout, CUBE_CORES, m,
             0.125 if scale is None else scale,

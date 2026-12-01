@@ -49,6 +49,8 @@
 
 using namespace AscendC;
 
+namespace na3d {
+
 constexpr uint32_t D = 64;         // head_dim
 constexpr uint32_t KS = 5;         // window per axis
 constexpr uint32_t SLICES = 25;    // KS (time) * KS (height)
@@ -65,6 +67,67 @@ constexpr uint32_t TILE_M = TM;    // queries per work item
 // if the time barely moves, that reading is right and the lever is fewer, larger
 // calls rather than anything inside one call (DB=2 already measured as a no-op).
 constexpr uint32_t STRIP = NV;     // TILE_M + (KS-1) = 68, up to a 16-wide fractal
+
+// The column chunk the vector side works in. This is UB algebra, not taste: the fixed
+// buffers (rmax/rsum/bc, outf/obf, red) take 94,208 of the 192 KB, which leaves 102,400
+// for mask+tile+weights -- and those three together need 10 * TILE_M * CH bytes. So
+// CH <= 80 at TILE_M=128, and 64 is the largest power of two under it. TILE_M=128 with
+// the whole 128-wide strip in one chunk needs 252 KB and does not build.
+//
+// CHUNK defaults to STRIP, which makes the chunk loop run exactly once and the whole
+// refactor a no-op -- that is the point. The old kernel must reproduce bit for bit at
+// CHUNK=STRIP before CHUNK=64 is allowed to mean anything.
+constexpr uint32_t CH  = CHUNK;
+constexpr uint32_t NCH = (STRIP + CH - 1u) / CH;
+static_assert(STRIP % CH == 0, "CHUNK must divide STRIP: a ragged last chunk would need its own extent");
+// ---------------------------------------------------------------------------
+// BANDFULL: do the softmax on the band, not on the padded rectangle.
+//
+// Per query row only KS=5 of the STRIP columns are in-window -- 25.6x redundancy at
+// STRIP=128, 16x at 80. The rectangle path pays that redundancy on the VECTOR unit,
+// which is where 58% of the kernel's time goes (38.68 ms of 66.54 at TM=64, measured
+// as full minus VMATH=0). Triton pays the same redundancy on the MATMUL unit, which
+// is why it wins: see flux3_neighborhood_cube.py's note on the deleted strip kernel.
+//
+// Band layout is [rows][SLOT_N * SLOT_W] floats: slot s holds row i's KS in-window
+// values at [s*SLOT_W, s*SLOT_W+KS), and SLOT_W=8 pads that to one 32 B UB block so
+// the extract needs no sub-block destination stride. SLOT_N=32 pads SLICES=25 up to
+// a power of two so the broadcast Sub walks 256 in four clean 64-element steps
+// (fp32's repeat limit; see the rectangle path's identical constraint).
+//
+// Measured budget for this path (dose-response probe, TM=64):
+//   copies only                 27.83 ms
+//   + one band softmax pass     27.88 ms   (intrinsic 1.13 ms, HIDDEN)
+//   + 5 passes                  27.93 ms
+//   + 25 passes                 50.62 ms   (1.134 ms/pass once exposed)
+// The AIV has ~5.6 ms of idle time waiting on MTE2/MTE3 and CrossCore flags; one
+// band pass costs 1.13 ms and fits inside it, so the arithmetic becomes free. The
+// rectangle's 38.68 ms does not fit and is paid almost in full.
+// SLOT_W is 16, not 8, and the reason is a measured hardware constraint: a UB->GM
+// DataCopyPad faults (aicore error 507015) unless the UB source address is 32 B
+// aligned. A BF16 slot of 8 elements is 16 B, so every odd slot landed on a 16 B
+// boundary. Probe: scattering only the even slots ran clean, all slots faulted.
+// At 16 elements a slot is 64 B in FP32 and 32 B in BF16 -- both aligned -- and the
+// FP32 -> BF16 Cast stays a flat 1:1 op because the element counts still match.
+// What this generalises to, since "band" sounds more general than it is. Neighborhood
+// attention takes kernel_size, stride, dilation and causal masking per axis; the band
+// is the W axis only, while T and H are the SLICES loop. So:
+//   kernel_size W   constant (SLOT_W must be >= KS and a whole 32 B block)
+//   kernel_size T/H change SLICES
+//   stride      W   one constant: lo(i) advances by s, so the diagonal stride on the
+//                   extract becomes STRIP + s instead of STRIP + 1
+//   stride      T/H change the slice enumeration
+//   dilation    W   DEGRADES 5x: in-window columns become lo, lo+d, ... so the one
+//                   KS-element burst splits into KS single-element bursts, and burst
+//                   count is the cost that binds here (measured, not assumed)
+//   dilation    T/H free -- it only changes which slices are taken
+//   causal          one constant: the window becomes [i-KS+1, i], i.e. another lo(i).
+//                   Time is already causal in production; g.nSlices/g.first carry it.
+// flux3's VAE pins kernel_size=(5,5,5), is_causal=(True,False,False) and never plumbs
+// stride or dilation at all -- see try_na3d_cube's early-out.
+constexpr uint32_t SLOT_W = 16;
+constexpr uint32_t SLOT_N = SLICES;             // 25; no need to pad, Sub walks a tail
+constexpr uint32_t BAND_W = SLOT_N * SLOT_W;    // 400 floats per row
 constexpr uint32_t OUTN = 256;     // PV's C shares B's leading dim; see SetOrgShape below
 constexpr uint32_t FP32_BLK = 8;   // FP32 elements in a 32 B block
 constexpr float NEG = -3.0e38f;    // std::numeric_limits is a host function here
@@ -101,6 +164,10 @@ constexpr MatmulConfig NA_CFG = GetNormalConfig();
 using QkA = matmul::MatmulType<TPosition::GM, CubeFormat::ND, bfloat16_t, false>;
 using QkB = matmul::MatmulType<TPosition::GM, CubeFormat::ND, bfloat16_t, true>;
 using QkC = matmul::MatmulType<TPosition::GM, CubeFormat::ND, float>;
+// QKL1 的绕道臂专用:C 落 A1(L1)而不是 GM。依据 matmul_client.h:997
+//     ASSERT((PhyPosIsL1(C_TYPE::pos)) && "IterateAll LocalTensor only supports L1 Buffer(A1/B1)")
+// —— 参数名叫 ubCmatrix 而断言说只支持 L1,两者矛盾,所以这条路必须实测。
+using QkCL1 = matmul::MatmulType<TPosition::A1, CubeFormat::ND, float>;
 using PvA = matmul::MatmulType<TPosition::GM, CubeFormat::ND, bfloat16_t, false>;
 using PvB = matmul::MatmulType<TPosition::GM, CubeFormat::ND, bfloat16_t, false>;
 using PvC = matmul::MatmulType<TPosition::GM, CubeFormat::ND, float>;
@@ -186,7 +253,7 @@ __aicore__ inline Geom geometry(uint32_t item, uint32_t lenT, uint32_t lenH,
     return g;
 }
 
-extern "C" __global__ __aicore__ void na3d_mm(
+__aicore__ inline void na3dBody(
     GM_ADDR qGm, GM_ADDR kGm, GM_ADDR vGm, GM_ADDR oGm,
     GM_ADDR scoreGm, GM_ADDR weightGm, GM_ADDR accGm, GM_ADDR denomGm,
     GM_ADDR maskGm,
@@ -198,13 +265,9 @@ extern "C" __global__ __aicore__ void na3d_mm(
     // heads*dim = 256 in the traced layout) while V stays the unbound view of the packed
     // tensor (3*heads*dim = 768). One stride cannot express that, and a harness that
     // builds all three contiguously can never expose it.
-    uint32_t strideQk, uint32_t strideV, float scale)
+    uint32_t strideQk, uint32_t strideV, float scale,
+    float kAbsMax)
 {
-    // One Cube core paired with two vector cores. Without this the launch does not
-    // schedule the halves together and every CrossCoreSetFlag waits for a partner that
-    // was never created -- a hang with no fault code.
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-
     GlobalTensor<bfloat16_t> q, k, v, o, wt;
     GlobalTensor<float> sc, acc, den, mk;
     q.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(qGm));
@@ -300,6 +363,19 @@ extern "C" __global__ __aicore__ void na3d_mm(
 #endif
     if ASCEND_IS_AIC {
         TPipe pipe;
+#if QKL1
+        // 这个 TBuf 必须是本侧**第一个**分配的 UB 缓冲。AIC 自己没有 UB,
+        // CopyCbufToUbuf 要的是 AIV 地址空间里的偏移;两侧 buffer 集合完全不同
+        // (AIC 只有 matmul,AIV 有八个),所以靠"同序分配"对不齐 ——
+        // 靠"两侧都第一个分配"才对齐,那它在两边都在偏移 0,与后面分配什么无关。
+        TBuf<TPosition::VECCALC> detMirrorB;
+        pipe.InitBuffer(detMirrorB, TILE_M * STRIP * sizeof(float));      // 20 KB
+        LocalTensor<float> detMirror = detMirrorB.Get<float>();
+        TBuf<TPosition::A1> scL1B;
+        pipe.InitBuffer(scL1B, TILE_M * STRIP * sizeof(float));           // 20 KB,L1 共 512 KB
+        LocalTensor<float> scL1 = scL1B.Get<float>();
+        matmul::Matmul<QkA, QkB, QkCL1, QkCL1, NA_CFG> mmQkL1;
+#endif
         matmul::Matmul<QkA, QkB, QkC, QkC, NA_CFG> mmQk;
         matmul::Matmul<PvA, PvB, PvC, PvC, NA_CFG> mmPv;
         TCubeTiling tQk, tPv;
@@ -307,6 +383,9 @@ extern "C" __global__ __aicore__ void na3d_mm(
         fillTiling(tPv, TILE_M, D, STRIP);
         mmQk.Init(&tQk, &pipe);
         mmPv.Init(&tPv, &pipe);
+#if QKL1
+        mmQkL1.Init(&tQk, &pipe);   // 和 mmQk 同一份 tiling,只有 C 的落点不同
+#endif
 
         // Loop invariants, hoisted out of both loops. Both fit in uint32 at the
         // production shape (kElems = 94,371,840 and need = 20,288 at STRIP = 80), so the
@@ -346,6 +425,40 @@ extern "C" __global__ __aicore__ void na3d_mm(
                 // orgKa and orgKb are the leading dimensions of q and of the key strip,
                 // both heads*D, which is how one head's columns are selected without
                 // copying anything. orgN is the score tile's width.
+#if QKL1
+                // 绕道臂:只有第 0 片走 C->L1->UB,其余片保持 GM 原路,下游完全不变。
+                // 一个 Matmul 实例的 IterateAll 重载由 QkC::pos 固定,**不能**一片去
+                // L1、一片去 GM,所以 L1 那条路要独立的实例 mmQkL1。
+                // 这一跳不需要新旗标:它发生在 FLAG_QK **之前**,AIV 在之后才读。
+                if (s == 0) {
+                    mmQkL1.SetOrgShape(TILE_M, STRIP, strideQk, strideQk);
+                    mmQkL1.SetTensorA(q[qOff]);
+                    mmQkL1.SetTensorB(k[kOff], true);
+                    mmQkL1.SetSingleShape(TILE_M, STRIP, D);
+                    mmQkL1.template IterateAll<false>(scL1);
+                    // FIX_MTE1:Fixpipe 把 L0C 写进 L1,MTE1 才能读它。
+                    // 枚举里确有这个事件(HardEvent 与 HardEventAic 都有),不是编的。
+                    const int32_t eFM = GetTPipePtr()->FetchEventID(HardEvent::FIX_MTE1);
+                    SetFlag<HardEvent::FIX_MTE1>(eFM);
+                    WaitFlag<HardEvent::FIX_MTE1>(eFM);
+                    // 整块拷给**两个**子核:每个子核只写自己那几行,但它从整块里取,
+                    // 这样不必假设 r0 怎么算出来的,也没有跨子核竞争。
+                    CopyCbufToUbuf<float, 0>(
+                        reinterpret_cast<__ubuf__ float*>(detMirror.GetPhyAddr()),
+                        reinterpret_cast<__cbuf__ float*>(scL1.GetPhyAddr()),
+                        1, TILE_M * STRIP * sizeof(float) / 32, 0, 0);
+                    CopyCbufToUbuf<float, 1>(
+                        reinterpret_cast<__ubuf__ float*>(detMirror.GetPhyAddr()),
+                        reinterpret_cast<__cbuf__ float*>(scL1.GetPhyAddr()),
+                        1, TILE_M * STRIP * sizeof(float) / 32, 0, 0);
+#if QKDUMP == 0
+                    continue;   // 正常绕道:第 0 片只走 L1
+#endif
+                    // QKDUMP 下不 continue —— 第 0 片两条路都算一遍:
+                    // GM 原路落到 sc(参考),L1 绕道落到 mk(待查)。host 逐元素对拍,
+                    // 一次分开三种可能:值对位置乱=NZ 布局;全垃圾=没落地;一半对=残余竞态。
+                }
+#endif
                 mmQk.SetOrgShape(TILE_M, STRIP, strideQk, strideQk);
                 mmQk.SetTensorA(q[qOff]);
                 // The transpose is selected by SetTensorB's RUNTIME argument. Measured:
@@ -357,6 +470,15 @@ extern "C" __global__ __aicore__ void na3d_mm(
                 mmQk.SetSingleShape(TILE_M, STRIP, D);
                 mmQk.template IterateAll<false>(sc[base + static_cast<uint64_t>(s) * TILE_M * STRIP]);
             }
+#if QKL1
+            // 绕道的 L1->UB 走 PIPE_MTE1,而下面这个旗标是 PIPE_FIX 发的 ——
+            // FIX 不排 MTE1,旗标可以在拷贝落地**之前**就发出去,AIV 于是读到
+            // 还没填的镜像区。我插了 FIX_MTE1 却漏了反向的 MTE1_FIX:
+            // 和今晚 Duplicate/提取那次是同一类错(旗标只排它自己那条流水)。
+            const int32_t eMF = GetTPipePtr()->FetchEventID(HardEvent::MTE1_FIX);
+            SetFlag<HardEvent::MTE1_FIX>(eMF);
+            WaitFlag<HardEvent::MTE1_FIX>(eMF);
+#endif
 #if PHASE >= 2
             CrossCoreSetFlag<XMODE, PIPE_FIX>(FLAG_QK);
             CrossCoreWaitFlag<XMODE>(FLAG_SM);
@@ -365,9 +487,32 @@ extern "C" __global__ __aicore__ void na3d_mm(
             continue;
 #endif
 
+            // BANDFULL writes only the KS in-window columns of each row and leaves every
+            // other column alone, so those columns must be zero -- and with one item per
+            // core they were, because the caller allocates the buffer zeroed. With 822
+            // items per core they are not: lo(i) = clamp(cOffset + i, 0, loMax) depends
+            // only on the w group, the groups' column runs are disjoint, so the previous
+            // item of the OTHER group left nonzero weights exactly where this item needs
+            // zeros, and PV summed both. Measured: bit-identical to the rectangle path at
+            // 28 items (1/core), max err 6.36 at 23040 items (822/core).
+            //
+            // The fix is one scratch region per (core, w group) instead of per core. It
+            // costs a factor of `groups` in weight memory (7.2 -> 14.3 MB at W=128) and
+            // nothing at runtime. Zeroing the other group's run on each group change was
+            // the alternative, and it would pay 25 x 3 extra stores every `heads` items.
+            //
+            // The stale slices beyond g.nSlices need no such care: PV loops s < nSlices.
+#if BANDFULL
+            uint64_t wBase = (static_cast<uint64_t>(core) * groups + g.w / TILE_M)
+                             * SLICES * TILE_M * STRIP;
+#else
             uint64_t wBase = static_cast<uint64_t>(core) * SLICES * TILE_M * STRIP;
+#endif
             uint64_t aBase = static_cast<uint64_t>(core) * TILE_M * OUTN;
-            for (uint32_t s = 0; s < g.nSlices; ++s) {
+            // PHASE 28 跳过 PV 的本体(连它从 GM 读权重的流量一起),但照常发 FLAG_PV ——
+            // AIV 在 1074 行等这个旗标,直接 continue 会死锁。PH=3 减 PH=28
+            // 因此恰好是「PV matmul + PV 读权重」这一项,别的全相同。
+            for (uint32_t s = 0; s < (PHASE == 28 ? 0u : g.nSlices); ++s) {
                 uint32_t vt = g.tBegin + s / KS;
                 uint32_t vh = g.hBegin + s % KS;
                 uint32_t vOff = ((vt * lenH + vh) * lenW + g.first) * strideV + g.head * D;
@@ -403,6 +548,9 @@ extern "C" __global__ __aicore__ void na3d_mm(
         }
         mmQk.End();
         mmPv.End();
+#if QKL1
+        mmQkL1.End();
+#endif
         return;
     }
 
@@ -416,21 +564,54 @@ extern "C" __global__ __aicore__ void na3d_mm(
 // it orders V against V, never V against MTE2/MTE3.
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> maskB; pipe.InitBuffer(maskB, TILE_M * STRIP * sizeof(float));
-    TBuf<TPosition::VECCALC> tileB; pipe.InitBuffer(tileB, TILE_M * STRIP * sizeof(float));
-    TBuf<TPosition::VECCALC> wB;    pipe.InitBuffer(wB, TILE_M * STRIP * sizeof(bfloat16_t));
+#if QKL1
+    // 和 AIC 侧的 detMirrorB 一样,必须是本侧**第一个**分配的 UB 缓冲 ——
+    // 两边都在偏移 0,AIC 的 CopyCbufToUbuf 才落在这里。
+    // UB 账(BANDFULL=1, TM=64, SUB2=1):rowB+sumB+bcB 6,144 + outB+obfB 24,576
+    // + redB 65,536 + bandB+bandbfB 76,800 = 173,056 B,192 KB 里余 23 KB,
+    // 这块要 20 KB —— 装得下,剩 3 KB。超了的表现是 aicore 异常 507015。
+    TBuf<TPosition::VECCALC> detB;
+    pipe.InitBuffer(detB, TILE_M * STRIP * sizeof(float));
+    LocalTensor<float> det = detB.Get<float>();
+#endif
+#if !BANDFULL
+    // 矩形那条路专用。BANDFULL 下它们一个字节都用不到,而三个加起来 50 KB:
+    // 留着会把 UB 顶到 192 KB 的上限上,表现就是 aicore 异常 507015。
+    TBuf<TPosition::VECCALC> maskB; pipe.InitBuffer(maskB, TILE_M * CH * sizeof(float));
+    TBuf<TPosition::VECCALC> tileB; pipe.InitBuffer(tileB, TILE_M * CH * sizeof(float));
+    TBuf<TPosition::VECCALC> wB;    pipe.InitBuffer(wB, TILE_M * CH * sizeof(bfloat16_t));
+#endif
     TBuf<TPosition::VECCALC> rowB;  pipe.InitBuffer(rowB, TILE_M * FP32_BLK * sizeof(float));
     TBuf<TPosition::VECCALC> sumB;  pipe.InitBuffer(sumB, TILE_M * FP32_BLK * sizeof(float));
     TBuf<TPosition::VECCALC> bcB;   pipe.InitBuffer(bcB, TILE_M * FP32_BLK * sizeof(float));
     TBuf<TPosition::VECCALC> outB;  pipe.InitBuffer(outB, TILE_M * D * sizeof(float));
     TBuf<TPosition::VECCALC> obfB;  pipe.InitBuffer(obfB, TILE_M * D * sizeof(bfloat16_t));
+    // 带状的 Pattern 规约形状是 [rows][BAND_W=256],比矩形的 [rows][CH=80] 宽 3.2 倍,
+    // 工作区要跟着放宽。不够就是越界写,而越界写在这里的表现正是 aicore 异常 507015。
+#if BANDFULL
+    TBuf<TPosition::VECCALC> redB;  pipe.InitBuffer(redB, 64 * 1024);
+#else
     TBuf<TPosition::VECCALC> redB;  pipe.InitBuffer(redB, 32 * 1024);
+#endif
+#if BANDFULL
+    TBuf<TPosition::VECCALC> bandB;   pipe.InitBuffer(bandB,   TILE_M * BAND_W / (SUB2 ? 2 : 1) * sizeof(float));
+    TBuf<TPosition::VECCALC> bandbfB; pipe.InitBuffer(bandbfB, TILE_M * BAND_W / (SUB2 ? 2 : 1) * sizeof(bfloat16_t));
+    LocalTensor<float>      band   = bandB.Get<float>();
+    LocalTensor<bfloat16_t> bandbf = bandbfB.Get<bfloat16_t>();
+#endif
+#if !BANDFULL
     LocalTensor<float> mask = maskB.Get<float>();
     LocalTensor<float> tile = tileB.Get<float>();
+#endif
+#if !BANDFULL
     LocalTensor<bfloat16_t> wbf = wB.Get<bfloat16_t>();
+#endif
     LocalTensor<float> rmax = rowB.Get<float>();
     LocalTensor<float> rsum = sumB.Get<float>();
     LocalTensor<float> bc = bcB.Get<float>();
+    // bc 的别名。广播用的那个块展开缓冲,两条路(矩形 / 带状)和归一化段共用,
+    // 所以声明要在任何 #if 之外。
+    LocalTensor<float> brc = bc;
     LocalTensor<float> outf = outB.Get<float>();
     LocalTensor<bfloat16_t> obf = obfB.Get<bfloat16_t>();
     LocalTensor<uint8_t> red = redB.Get<uint8_t>();
@@ -459,7 +640,17 @@ extern "C" __global__ __aicore__ void na3d_mm(
     const uint32_t rows = TILE_M;
 #endif
     // The reduce shape describes THIS subcore's row range, not the whole tile.
-    uint32_t shapeS[2] = {rows, STRIP};
+    uint32_t shapeS[2] = {rows, CH};
+    // One chunk's worth of GM->UB and UB->GM extents. Strides are in BYTES and sit on
+    // the side that is strided: the score tile is row-major TILE_M x STRIP, so a
+    // CH-wide window skips (STRIP - CH) elements between rows.
+    DataCopyExtParams chExt;
+    chExt.blockCount = rows; chExt.blockLen = CH * sizeof(float);
+    chExt.srcStride = (STRIP - CH) * sizeof(float); chExt.dstStride = 0; chExt.rsv = 0;
+    DataCopyPadExtParams<float> chPad;
+    DataCopyExtParams wExt;
+    wExt.blockCount = rows; wExt.blockLen = CH * sizeof(bfloat16_t);
+    wExt.srcStride = 0; wExt.dstStride = (STRIP - CH) * sizeof(bfloat16_t); wExt.rsv = 0;
     // The rendezvous is not symmetric, which is what deadlocked the first version.
     // AIC -> AIV is a broadcast: the Cube side sets once and BOTH vector cores wait, so
     // both must consume every such flag or a stale set satisfies the next iteration's
@@ -489,8 +680,9 @@ extern "C" __global__ __aicore__ void na3d_mm(
         //
         // (A clamped row cannot borrow its neighbour's band either way -- they share
         // COLUMNS, but q differs per row, so the scores differ.)
-        DataCopy(mask, mk[static_cast<uint64_t>(g.w / TILE_M) * TILE_M * STRIP],
-                 TILE_M * STRIP);
+        // Mask moved into each chunk loop below: it is invariant across slices but not
+        // across chunks, and the UB buffer now holds one chunk, not the whole strip.
+        // Loading TILE_M * STRIP into a TILE_M * CH buffer is how this first overflowed.
         SetFlag<HardEvent::MTE2_V>(evM2V);
         WaitFlag<HardEvent::MTE2_V>(evM2V);
         // Zero the accumulator the Cube side will atomically add into.
@@ -512,33 +704,276 @@ extern "C" __global__ __aicore__ void na3d_mm(
 #endif
 
         CrossCoreWaitFlag<XMODE>(FLAG_QK);
+#if QKL1
+        // 第 0 片的分数是经 L1->UB 绕道来的,这里写回 GM 的老位置,下游一个字不用改 ——
+        // 所以现有的数值门禁直接就是这条通路的验证:绕道坏了,第 0 片就错。
+        // 每个子核只写自己那几行(r0/rows,见上面的定义),互不重叠,没有跨子核竞争。
+#if QKDUMP == 4
+        // 臂 D:和 C 完全相同,只多一道数据缓存维护。
+        // 线索:det 逐位正确 + max err 三次一致 + mean 每次都变 + den 有限(不是 nan,
+        // 所以写不是完全不可见) => AIV 的写是"部分可见"。MTE3_MTE2 排的是流水,
+        // 排不了 GM 这一跳的可见性 —— 这一臂就是验这句话。
+        DataCopy(sc[base + static_cast<uint64_t>(r0) * STRIP],
+                 det[static_cast<uint64_t>(r0) * STRIP], rows * STRIP);
+        DataCacheCleanAndInvalid<float, CacheLine::ENTIRE_DATA_CACHE>(sc);
+#elif QKDUMP == 2
+        // 判别臂:两条路都算过,sc 里已经是正确的 GM 数据,这里用 det 再盖一遍 ——
+        // 盖的是**一模一样的值**,所以这一臂只测搬运、不测数值:
+        // 坏 => 病在这个 DataCopy;好 => 搬运没问题,病在"GM 路被 skip 了"本身。
+        DataCopy(sc[base + static_cast<uint64_t>(r0) * STRIP],
+                 det[static_cast<uint64_t>(r0) * STRIP], rows * STRIP);
+#elif QKDUMP == 1
+        // 只让核 0 写:mk 是单块缓冲,28 个核都写就是互相覆盖,读出来无法归因。
+        if (core == 0) {
+            DataCopy(mk[static_cast<uint64_t>(r0) * STRIP],
+                     det[static_cast<uint64_t>(r0) * STRIP], rows * STRIP);
+        }
+#else
+        DataCopy(sc[base + static_cast<uint64_t>(r0) * STRIP],
+                 det[static_cast<uint64_t>(r0) * STRIP], rows * STRIP);
+#endif
+        // MTE3 写完,下面带状提取用 MTE2 读 —— 要跨流水排序,不是 PipeBarrier<PIPE_V>
+        // 能管的(今晚已经在 Duplicate/提取那里踩过一次同样的坑)。
+        const int32_t eM32 = GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2);
+        SetFlag<HardEvent::MTE3_MTE2>(eM32);
+        WaitFlag<HardEvent::MTE3_MTE2>(eM32);
+#endif
 
 #if PHASE == 2
         CrossCoreSetFlag<XMODE, PIPE_MTE3>(FLAG_SM);
         continue;
 #endif
-        // Pass one: the exact row maximum. The strip is 80 wide, not 128, and one
-        // Pattern reduce handles the whole tile, so there is no reason to fall back on
-        // a Cauchy-Schwarz upper bound the way the Triton kernel has to.
-        for (uint32_t s = 0; s < g.nSlices; ++s) {
-            DataCopy(tile[r0 * STRIP],
-                     sc[base + static_cast<uint64_t>(s) * TILE_M * STRIP + r0 * STRIP],
-                     rows * STRIP);
+#if BANDFULL
+        // ---- Band softmax. Replaces both rectangle passes. ----
+        //
+        // lo(i) = clamp(g.cOffset + i, 0, STRIP - KS) is the first in-window strip
+        // column for row i. That matches run_mm.py's
+        //     lo = min(max(w0 + i - 2, 0), W - KS) - first
+        // term for term, with cOffset = (w0 - 2) - first carrying the left-edge
+        // negative. Do not re-derive it: kernel and host must agree exactly, or the
+        // band holds the wrong columns and the scatter puts them back wrong.
+        //
+        // lo advances by one per row EXCEPT where the clamp binds, so the source is
+        // not one diagonal but three runs: a flat low-clamped head, the diagonal, and
+        // a flat high-clamped tail. Three DataCopyPads instead of one costs three
+        // instruction issues, not three times the data -- blockCount still sums to
+        // `rows`, and the band probe established that the binding cost is burst count,
+        // not call count (16x fewer bytes bought only 1.5 ms).
+        {
+            const int32_t co    = g.cOffset;
+            const int32_t loMax = static_cast<int32_t>(STRIP - KS);
+            const int32_t a     = static_cast<int32_t>(r0);
+            const int32_t b     = a + static_cast<int32_t>(rows);
+            // Rows [0, iLoEnd) are low-clamped (lo = 0); [iHiBeg, TILE_M) are
+            // high-clamped (lo = loMax). iHiBeg >= iLoEnd always, since loMax >= 0.
+            const int32_t iLoEnd = co < 0 ? -co : 0;
+            const int32_t iHiBeg = loMax - co + 1;
+            const int32_t c1e = iLoEnd < a ? a : (iLoEnd > b ? b : iLoEnd);
+            const int32_t c3b = iHiBeg < a ? a : (iHiBeg > b ? b : iHiBeg);
+            const uint32_t n1 = static_cast<uint32_t>(c1e - a);
+            const uint32_t n3 = static_cast<uint32_t>(b - c3b);
+            const uint32_t n2 = rows - n1 - n3;
+
+            // Slots >= nSlices are never written by the extract, so pre-fill the band
+            // with NEG: one op, and it is what makes a short slice list safe.
+            Duplicate(band, NEG, rows * BAND_W);
+            // PipeBarrier<PIPE_V> 只在 V 流水内部排序。这个 Duplicate 走 PIPE_V,
+            // 下面的提取走 PIPE_MTE2 —— 没有跨流水的 flag,Duplicate 可以在提取**之后**
+            // 才落地,把刚写进去的分数重新刷成 NEG。实测症状:槽 0 整个是 NEG 而槽 1
+            // 有真值(部分重叠),分母因此等于 lane 总数 400。
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE2>(evVM2);
+            WaitFlag<HardEvent::V_MTE2>(evVM2);
+
+            // GM-side stride is in BYTES, UB-side in 32 B BLOCKS, and both are the GAP
+            // between bursts, not the pitch. Straight out of dav_3510's
+            // CopyGmToUbufAlignV2: srcStride310 = srcStride*unit + burstLength and
+            // dstStride310 = AlignUp(dstStride*32 + burst + pad, 32).
+            // The pad lanes (j >= KS) must hold NEG so that exp() drives them to zero --
+            // otherwise they would join the row's max and sum, and the scatter would
+            // hand PV garbage. DataCopyPad fills them itself: rightPadding counts the
+            // elements and paddingValue is what goes in them. That is what the
+            // parameter is for, and it is why this path needs no mask buffer at all
+            // (the w-direction clamp is already absorbed into lo(i)).
+            //
+            // dstStride310 = AlignUp(dstStride*32 + burstLength + padLength, 32), so
+            // for a BAND_W*4 = 1600 B row pitch with a 20 B burst and 44 B of padding:
+            // dstStride = (1600 - 64) / 32 = 48, exactly.
+            // PAD_N fills the REMAINDER OF THE LAST 32 B BLOCK, nothing more: burst 20 B
+            // + pad 12 B = 32 B exactly. Asking for SLOT_W - KS = 11 elements (44 B)
+            // faults with aicore error 507015 -- measured, with the no-padding arm of
+            // the same bisect running clean. Lanes KS..7 get NEG from this padding and
+            // lanes 8..15 keep the NEG that Duplicate wrote before the extract, so
+            // every pad lane is NEG either way and exp() drives them all to zero.
+            constexpr uint32_t PAD_N   = FP32_BLK - KS;                     // 3
+            static_assert(KS * sizeof(float) + PAD_N * sizeof(float) == 32u,
+                          "burst + padding must be exactly one 32 B block");
+            constexpr uint32_t DST_GAP = (BAND_W * sizeof(float)
+                                          - KS * sizeof(float)
+                                          - PAD_N * sizeof(float)) / 32u;   // 49
+            static_assert((DST_GAP * 32u + KS * sizeof(float) + PAD_N * sizeof(float)
+                           + 31u) / 32u * 32u == BAND_W * sizeof(float),
+                          "band row pitch must land on 32 B after AlignUp");
+            DataCopyExtParams e1, e2, e3;
+            e1.blockCount = n1; e1.blockLen = KS * sizeof(float);
+            e1.srcStride  = static_cast<int64_t>(STRIP - KS) * sizeof(float);
+            e1.dstStride  = DST_GAP; e1.rsv = 0;
+            e2 = e1; e2.blockCount = n2;
+            e2.srcStride = static_cast<int64_t>(STRIP + 1u - KS) * sizeof(float);
+            e3 = e1; e3.blockCount = n3;
+            DataCopyPadExtParams<float> bPad(true, 0, PAD_N, NEG);
+
+            for (uint32_t sl = 0; sl < (BFSTAGE >= 2 ? g.nSlices : 0u); ++sl) {
+                const uint64_t s0 = base + static_cast<uint64_t>(sl) * TILE_M * STRIP;
+                if (n1) DataCopyPad(band[sl * SLOT_W],
+                                    sc[s0 + static_cast<uint64_t>(a) * STRIP], e1, bPad);
+                if (n2) DataCopyPad(band[static_cast<uint32_t>(c1e - a) * BAND_W + sl * SLOT_W],
+                                    sc[s0 + static_cast<uint64_t>(c1e) * STRIP
+                                       + static_cast<uint64_t>(co + c1e)], e2, bPad);
+                if (n3) DataCopyPad(band[static_cast<uint32_t>(c3b - a) * BAND_W + sl * SLOT_W],
+                                    sc[s0 + static_cast<uint64_t>(c3b) * STRIP
+                                       + static_cast<uint64_t>(loMax)], e3, bPad);
+            }
             SetFlag<HardEvent::MTE2_V>(evM2V);
             WaitFlag<HardEvent::MTE2_V>(evM2V);
+
+            // Eleven vector ops for the whole item, against the rectangle path's
+            // 25 slices x NCH chunks x 14 = 700. Both reductions are a single op here
+            // because [rows][BAND_W] puts one query's slots on its own row, so
+            // Pattern::Reduce::AR already reduces the right axis.
             #if VMATH
-            Muls(tile[r0 * STRIP], tile[r0 * STRIP], scale, rows * STRIP);
+            Muls(band, band, scale, rows * BAND_W);
+            #endif
+            PipeBarrier<PIPE_V>();
+            uint32_t shapeB[2] = {rows, BAND_W};
+#if SHIFT && VMATH
+            // AR 的输出是打包的:每行一个 float,和矩形路径的 ReduceMax(bc[r0], ...) 一样。
+            ReduceMax<float, Pattern::Reduce::AR, false>(rmax[r0], band, red, shapeB, true);
+#else
+            Duplicate(rmax[r0], 0.0f, rows);
+#endif
+            PipeBarrier<PIPE_V>();
+            // 广播前必须 Brcb:Sub 的 src1BlkStride=0 让一个 repeat 的八个块读同一个块,
+            // 而那个块要装着该行最大值的八份拷贝。打包的 rmax 直接喂进去是错的 ——
+            // 照矩形路径第 818 行的写法,一个字不改。
+            #if VMATH
+            Brcb(bc[r0 * FP32_BLK], rmax[r0], rows / FP32_BLK, {1, FP32_BLK});
             #endif
             PipeBarrier<PIPE_V>();
             #if VMATH
-            Add(tile[r0 * STRIP], tile[r0 * STRIP], mask[r0 * STRIP], rows * STRIP);
+            for (uint32_t col = 0; col < BAND_W; col += 64u) {
+                // 64 elements per repeat is fp32's limit -- the same one the rectangle
+                // path hits. BAND_W = 400 leaves a 16-wide tail, handled like the
+                // rectangle path's own `cur`.
+                const uint64_t cur = BAND_W - col < 64u ? BAND_W - col : 64u;
+                Sub(band[col], band[col], bc[r0 * FP32_BLK], cur, rows,
+                    BinaryRepeatParams(1, 1, 0, BAND_W / FP32_BLK, BAND_W / FP32_BLK, 1));
+            }
+            #endif
+            PipeBarrier<PIPE_V>();
+            #if VMATH
+            Exp(band, band, rows * BAND_W);
+            #endif
+            PipeBarrier<PIPE_V>();
+            #if VMATH
+            ReduceSum<float, Pattern::Reduce::AR, false>(rsum[r0], band, red, shapeB, true);
+            #endif
+            PipeBarrier<PIPE_V>();
+            #if VMATH
+            Cast(bandbf, band, RoundMode::CAST_RINT, rows * BAND_W);
+            #endif
+            PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::V_MTE3>(evVM3);
+            WaitFlag<HardEvent::V_MTE3>(evVM3);
+
+            // Scatter back into the rectangle the Cube side reads for PV. Out-of-window
+            // columns must be zero, and they are, for two separate reasons: the weight
+            // buffer is allocated zeroed by the caller and the scatter never writes
+            // those columns, while the SLOT_W - KS pad lanes inside each written burst
+            // carry exp(NEG) = 0. Both together reproduce exactly what the rectangle
+            // path put there. A caller that hands this kernel a dirty weight buffer
+            // breaks the first half of that and nothing will report it.
+            //
+            // The UB-side srcStride is in 32 B blocks AND is force-aligned:
+            // srcStride310 = DivCeil(srcStride*32 + burst, 32) * 32. With a 16 B burst
+            // and a 512 B row pitch, 15 gives 15*32 + 16 = 496 -> 512 exactly. That
+            // rounding is documented in CopyUbufToGmAlignV2 ("srcstride should be 32B
+            // aligned"); the static_assert below is what keeps it from going silent.
+            // srcStride310 = DivCeil(srcStride*32 + burst, 32) * 32. Row pitch is
+            // BAND_W*2 = 800 B and the burst is 10 B, so 24 gives 24*32 + 10 = 778,
+            // which DivCeil lifts to 800 exactly.
+            constexpr uint32_t SRC_GAP = BAND_W * sizeof(bfloat16_t) / 32u - 1u;   // 24
+            static_assert((SRC_GAP * 32u + KS * sizeof(bfloat16_t) + 31u) / 32u * 32u
+                              == BAND_W * sizeof(bfloat16_t),
+                          "bandbf row pitch must land on 32 B after the forced align");
+            static_assert(SLOT_W * sizeof(bfloat16_t) % 32u == 0,
+                          "a BF16 slot must be a whole 32 B block: UB->GM faults otherwise");
+            DataCopyExtParams w1, w2, w3;
+            w1.blockCount = n1; w1.blockLen = KS * sizeof(bfloat16_t);
+            w1.srcStride  = SRC_GAP;
+            w1.dstStride  = static_cast<int64_t>(STRIP - KS) * sizeof(bfloat16_t);
+            w1.rsv = 0;
+            w2 = w1; w2.blockCount = n2;
+            w2.dstStride = static_cast<int64_t>(STRIP + 1u - KS) * sizeof(bfloat16_t);
+            w3 = w1; w3.blockCount = n3;
+
+            // 权重 scratch 按 (核, w 组) 分区 —— 见 AIC 侧 wBase 处的说明。
+            // 分数读继续用 base:分数每项都被 Cube 全量重写,不存在残留问题。
+            const uint64_t wbase = (static_cast<uint64_t>(core) * groups + g.w / TILE_M)
+                                   * SLICES * TILE_M * STRIP;
+            for (uint32_t sl = 0; sl < (BFSTAGE >= 3 ? g.nSlices : 0u); sl += BFALIGN ? 2u : 1u) {
+                const uint64_t s0 = wbase + static_cast<uint64_t>(sl) * TILE_M * STRIP;
+                if (n1) DataCopyPad(wt[s0 + static_cast<uint64_t>(a) * STRIP],
+                                    bandbf[sl * SLOT_W], w1);
+                if (n2) DataCopyPad(wt[s0 + static_cast<uint64_t>(c1e) * STRIP
+                                       + static_cast<uint64_t>(co + c1e)],
+                                    bandbf[static_cast<uint32_t>(c1e - a) * BAND_W + sl * SLOT_W], w2);
+                if (n3) DataCopyPad(wt[s0 + static_cast<uint64_t>(c3b) * STRIP
+                                       + static_cast<uint64_t>(loMax)],
+                                    bandbf[static_cast<uint32_t>(c3b - a) * BAND_W + sl * SLOT_W], w3);
+            }
+        }
+#endif  // BANDFULL
+#if !BANDFULL
+        // Pass one: the exact row maximum. The strip is 80 wide, not 128, and one
+        // Pattern reduce handles the whole tile, so there is no reason to fall back on
+        // a Cauchy-Schwarz upper bound the way the Triton kernel has to.
+#if SHIFT
+        // Chunk-outer / slice-inner. Mask is loaded once per chunk here; rmax and
+        // rsum stay correct because every chunk of every slice completes before the
+        // next pass starts. Body indentation is left as-is to keep the diff readable.
+        for (uint32_t c = 0; c < NCH; ++c) {
+            DataCopyPad(mask[r0 * CH],
+                        mk[static_cast<uint64_t>(g.w / TILE_M) * TILE_M * STRIP
+                           + static_cast<uint64_t>(r0) * STRIP + c * CH],
+                        chExt, chPad);
+            SetFlag<HardEvent::MTE2_V>(evM2V);
+            WaitFlag<HardEvent::MTE2_V>(evM2V);
+        for (uint32_t s = 0; s < g.nSlices; ++s) {
+            // The chunk is a CH-wide window into a STRIP-wide row-major tile, so this
+            // is a strided 2D copy, not a flat one. MTE2 either way, so the existing
+            // MTE2_V flag below still covers it.
+            // L2PROBE pins the slice index to 0 so every read hits the same 64 KB and
+            // cannot leave L2. Results are garbage; this prices GM round-trip traffic
+            // against transaction count, which the band probe could not separate.
+            DataCopyPad(tile[r0 * CH], sc[base + static_cast<uint64_t>(L2PROBE ? 0u : s) * TILE_M * STRIP
+                       + static_cast<uint64_t>(r0) * STRIP + c * CH],
+                        chExt, chPad);
+            SetFlag<HardEvent::MTE2_V>(evM2V);
+            WaitFlag<HardEvent::MTE2_V>(evM2V);
+            #if VMATH
+            Muls(tile[r0 * CH], tile[r0 * CH], scale, rows * CH);
+            #endif
+            PipeBarrier<PIPE_V>();
+            #if VMATH
+            Add(tile[r0 * CH], tile[r0 * CH], mask[r0 * CH], rows * CH);
             #endif
             PipeBarrier<PIPE_V>();
             // The third template parameter is isReuseSource, not anything to do with
             // padding: true lets the API clobber the source as scratch. Pass two reads
             // tile again after its reduce to build the BF16 weights, so it must be false.
             #if VMATH
-            ReduceMax<float, Pattern::Reduce::AR, false>(bc[r0], tile[r0 * STRIP], red, shapeS, true);
+            ReduceMax<float, Pattern::Reduce::AR, false>(bc[r0], tile[r0 * CH], red, shapeS, true);
             #endif
             PipeBarrier<PIPE_V>();
             #if VMATH
@@ -548,6 +983,50 @@ extern "C" __global__ __aicore__ void na3d_mm(
             SetFlag<HardEvent::V_MTE2>(evVM2);
             WaitFlag<HardEvent::V_MTE2>(evVM2);
         }
+        }
+#else
+        // Cauchy-Schwarz bound in place of the exact row maximum.
+        //
+        // The softmax shift cancels exactly between numerator and denominator, so ANY
+        // per-row upper bound gives the SAME result. It is not an approximation; a loose
+        // bound only costs mantissa bits. And
+        //     |q_i . k_j| <= ||q_i|| ||k_j|| <= ||q_i|| * sqrt(D) * max|k|,  sqrt(64) = 8.
+        // Masking only ever lowers a score, so a bound taken before the mask still bounds
+        // the masked scores.
+        //
+        // Cost: ONE reduction over TILE_M x D per item, against 25 * NCH reductions over
+        // the score tile above. This is also the ONLY form that removes the pass while PV
+        // stays a single matmul over all 25 slices: a running maximum would have slice s
+        // use m_s and later slices raise it, leaving a correction exp(m_s(i) - m_fin(i))
+        // that depends on BOTH row and slice -- an elementwise rescale of the weights,
+        // which cannot be hoisted out of one matmul. Flash's running max needs PV
+        // accumulated per slice, i.e. 25 cross-core round trips instead of one.
+        //
+        // obf (TILE_M x D bf16) and outf (TILE_M x D fp32) are both dead at this point --
+        // outf is only read after pass 2 writes it -- so neither needs a new buffer.
+        {
+            uint32_t qOff = ((g.t * lenH + g.h) * lenW + g.w) * strideQk + g.head * D;
+            DataCopyExtParams qe;
+            qe.blockCount = rows; qe.blockLen = D * sizeof(bfloat16_t);
+            qe.srcStride = (strideQk - D) * sizeof(bfloat16_t); qe.dstStride = 0; qe.rsv = 0;
+            DataCopyPadExtParams<bfloat16_t> qpad;
+            DataCopyPad(obf[r0 * D],
+                        q[qOff + static_cast<uint64_t>(r0) * strideQk], qe, qpad);
+            SetFlag<HardEvent::MTE2_V>(evM2V);
+            WaitFlag<HardEvent::MTE2_V>(evM2V);
+            Cast(outf[r0 * D], obf[r0 * D], RoundMode::CAST_NONE, rows * D);
+            PipeBarrier<PIPE_V>();
+            Mul(outf[r0 * D], outf[r0 * D], outf[r0 * D], rows * D);
+            PipeBarrier<PIPE_V>();
+            uint32_t shapeQ[2] = {rows, D};
+            ReduceSum<float, Pattern::Reduce::AR, false>(rmax[r0], outf[r0 * D], red, shapeQ, true);
+            PipeBarrier<PIPE_V>();
+            Sqrt(rmax[r0], rmax[r0], rows);
+            PipeBarrier<PIPE_V>();
+            Muls(rmax[r0], rmax[r0], 8.0f * kAbsMax * scale, rows);
+            PipeBarrier<PIPE_V>();
+        }
+#endif
 
 #if PHASE == 26
         // Is the row maximum itself right? An inf downstream means some row of rmax is
@@ -562,7 +1041,6 @@ extern "C" __global__ __aicore__ void na3d_mm(
         continue;
 #endif
         // Pass two: exp, the denominator, and the BF16 weights the Cube side reads.
-        LocalTensor<float> brc = bc;
         #if VMATH
         Brcb(brc[r0 * FP32_BLK], rmax[r0], rows / FP32_BLK, {1, FP32_BLK});
         #endif
@@ -578,18 +1056,62 @@ extern "C" __global__ __aicore__ void na3d_mm(
         CrossCoreSetFlag<XMODE, PIPE_MTE3>(FLAG_SM);
         continue;
 #endif
+        // Chunk-outer / slice-inner. Mask is loaded once per chunk here; rmax and
+        // rsum stay correct because every chunk of every slice completes before the
+        // next pass starts. Body indentation is left as-is to keep the diff readable.
+        for (uint32_t c = 0; c < NCH; ++c) {
+            DataCopyPad(mask[r0 * CH],
+                        mk[static_cast<uint64_t>(g.w / TILE_M) * TILE_M * STRIP
+                           + static_cast<uint64_t>(r0) * STRIP + c * CH],
+                        chExt, chPad);
+            SetFlag<HardEvent::MTE2_V>(evM2V);
+            WaitFlag<HardEvent::MTE2_V>(evM2V);
         for (uint32_t s = 0; s < g.nSlices; ++s) {
-            DataCopy(tile[r0 * STRIP],
-                     sc[base + static_cast<uint64_t>(s) * TILE_M * STRIP + r0 * STRIP],
-                     rows * STRIP);
+            // The chunk is a CH-wide window into a STRIP-wide row-major tile, so this
+            // is a strided 2D copy, not a flat one. MTE2 either way, so the existing
+            // MTE2_V flag below still covers it.
+#if BAND
+            // Band-extraction TRAFFIC PROBE. Row i's in-window columns are
+            // [c0(i), c0(i)+5) with c0(i) = i + cOffset in the affine interior, so the
+            // band element (i, dw) sits at i*(STRIP+1) + cOffset + dw: for a fixed row
+            // the five are contiguous, and consecutive rows are (STRIP+1) floats apart.
+            // One strided copy per slice therefore fetches the whole band.
+            //
+            // blockLen is 32 B, not 20 B: five floats are the useful payload but MTE2's
+            // granule is 32 B, so 3 floats per row are paid for and thrown away. That
+            // 1.6x waste is the thing this probe exists to price -- the paper saving is
+            // 1.6 MB -> 100 KB per item (16x), and the question is how much of it the
+            // granule gives back.
+            //
+            // cOffset is pinned to 0 and the clamped end rows are ignored: this measures
+            // TRAFFIC ONLY and its outputs are not checked. It must never run with
+            // VMATH=1 and be read as a result.
+            {
+                DataCopyExtParams be;
+                be.blockCount = rows; be.blockLen = 8 * sizeof(float);
+                be.srcStride = (STRIP + 1) * sizeof(float) - 8 * sizeof(float);
+                be.dstStride = 0; be.rsv = 0;
+                DataCopyPad(tile[r0 * 8],
+                            sc[base + static_cast<uint64_t>(s) * TILE_M * STRIP
+                               + static_cast<uint64_t>(r0) * (STRIP + 1)],
+                            be, chPad);
+            }
+#else
+            // L2PROBE pins the slice index to 0 so every read hits the same 64 KB and
+            // cannot leave L2. Results are garbage; this prices GM round-trip traffic
+            // against transaction count, which the band probe could not separate.
+            DataCopyPad(tile[r0 * CH], sc[base + static_cast<uint64_t>(L2PROBE ? 0u : s) * TILE_M * STRIP
+                       + static_cast<uint64_t>(r0) * STRIP + c * CH],
+                        chExt, chPad);
+#endif
             SetFlag<HardEvent::MTE2_V>(evM2V);
             WaitFlag<HardEvent::MTE2_V>(evM2V);
             #if VMATH
-            Muls(tile[r0 * STRIP], tile[r0 * STRIP], scale, rows * STRIP);
+            Muls(tile[r0 * CH], tile[r0 * CH], scale, rows * CH);
             #endif
             PipeBarrier<PIPE_V>();
             #if VMATH
-            Add(tile[r0 * STRIP], tile[r0 * STRIP], mask[r0 * STRIP], rows * STRIP);
+            Add(tile[r0 * CH], tile[r0 * CH], mask[r0 * CH], rows * CH);
             #endif
             PipeBarrier<PIPE_V>();
             // One value per row broadcast across the row: src1BlkStride 0 makes all
@@ -599,11 +1121,11 @@ extern "C" __global__ __aicore__ void na3d_mm(
             // STRIP=80 is out of range and the columns must be walked in chunks of 64
             // (api-repeat-limits.md's SubWithBroadcast does exactly this). src1 is not
             // offset by col: the row's maximum does not depend on the column.
-            for (uint32_t col = 0; col < STRIP; col += 64) {
-                uint32_t cur = (STRIP - col) < 64 ? (STRIP - col) : 64;
+            for (uint32_t col = 0; col < CH; col += 64) {
+                uint32_t cur = (CH - col) < 64 ? (CH - col) : 64;
                 #if VMATH
-                Sub(tile[r0 * STRIP + col], tile[r0 * STRIP + col], brc[r0 * FP32_BLK], cur, rows,
-                    BinaryRepeatParams(1, 1, 0, STRIP / FP32_BLK, STRIP / FP32_BLK, 1));
+                Sub(tile[r0 * CH + col], tile[r0 * CH + col], brc[r0 * FP32_BLK], cur, rows,
+                    BinaryRepeatParams(1, 1, 0, CH / FP32_BLK, CH / FP32_BLK, 1));
                 #endif
             }
             PipeBarrier<PIPE_V>();
@@ -612,12 +1134,12 @@ extern "C" __global__ __aicore__ void na3d_mm(
             PipeBarrier<PIPE_V>();
 #endif
             #if VMATH
-            Exp(tile[r0 * STRIP], tile[r0 * STRIP], rows * STRIP);
+            Exp(tile[r0 * CH], tile[r0 * CH], rows * CH);
             #endif
             PipeBarrier<PIPE_V>();
             LocalTensor<float> part = outf;   // reused: the accumulator is zeroed again below
             #if VMATH
-            ReduceSum<float, Pattern::Reduce::AR, false>(part[r0], tile[r0 * STRIP], red, shapeS, true);
+            ReduceSum<float, Pattern::Reduce::AR, false>(part[r0], tile[r0 * CH], red, shapeS, true);
             #endif
             PipeBarrier<PIPE_V>();
             #if VMATH
@@ -625,13 +1147,14 @@ extern "C" __global__ __aicore__ void na3d_mm(
             #endif
             PipeBarrier<PIPE_V>();
             #if VMATH
-            Cast(wbf[r0 * STRIP], tile[r0 * STRIP], RoundMode::CAST_RINT, rows * STRIP);
+            Cast(wbf[r0 * CH], tile[r0 * CH], RoundMode::CAST_RINT, rows * CH);
             #endif
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE3>(evVM3);
             WaitFlag<HardEvent::V_MTE3>(evVM3);
-            DataCopy(wt[base + static_cast<uint64_t>(s) * TILE_M * STRIP + r0 * STRIP],
-                     wbf[r0 * STRIP], rows * STRIP);
+            DataCopyPad(wt[base + static_cast<uint64_t>(s) * TILE_M * STRIP
+                           + static_cast<uint64_t>(r0) * STRIP + c * CH],
+                        wbf[r0 * CH], wExt);
             SetFlag<HardEvent::MTE3_V>(evM3V);
             WaitFlag<HardEvent::MTE3_V>(evM3V);
             // The next slice's MTE2 load must not overwrite tile while this slice's Exp
@@ -640,6 +1163,7 @@ extern "C" __global__ __aicore__ void na3d_mm(
             // between two runs of the same binary, which an addressing bug cannot do.
             SetFlag<HardEvent::V_MTE2>(evVM2);
             WaitFlag<HardEvent::V_MTE2>(evVM2);
+        }
         }
 #if PHASE == 30
         SetFlag<HardEvent::V_MTE3>(evVM3);
@@ -650,6 +1174,7 @@ extern "C" __global__ __aicore__ void na3d_mm(
         CrossCoreSetFlag<XMODE, PIPE_MTE3>(FLAG_SM);
         continue;
 #endif
+#endif  // !BANDFULL
         CrossCoreSetFlag<XMODE, PIPE_MTE3>(FLAG_SM);
 #if PHASE < 3
         SetFlag<HardEvent::V_MTE3>(evVM3);
@@ -711,13 +1236,31 @@ extern "C" __global__ __aicore__ void na3d_mm(
     }
 }
 
+}  // namespace na3d
+
+extern "C" __global__ __aicore__ void na3d_mm(
+    GM_ADDR qGm, GM_ADDR kGm, GM_ADDR vGm, GM_ADDR oGm,
+    GM_ADDR scoreGm, GM_ADDR weightGm, GM_ADDR accGm, GM_ADDR denomGm, GM_ADDR maskGm,
+    uint32_t lenT, uint32_t lenH, uint32_t lenW, uint32_t heads,
+    uint32_t strideQk, uint32_t strideV, float scale, float kAbsMax)
+{
+    // One Cube core paired with two vector cores. Without this the launch does not
+    // schedule the halves together and every CrossCoreSetFlag waits for a partner that
+    // was never created -- a hang with no fault code. It has to sit in the __global__
+    // entry, which is why the entry is not simply inside the namespace.
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    na3d::na3dBody(qGm, kGm, vGm, oGm, scoreGm, weightGm, accGm, denomGm, maskGm,
+                   lenT, lenH, lenW, heads, strideQk, strideV, scale, kAbsMax);
+}
+
 extern "C" void na3d_mm_launch(uint32_t blockDim, void *stream, uint8_t *qp, uint8_t *kp,
                                uint8_t *vp, uint8_t *op, uint8_t *scp, uint8_t *wp,
                                uint8_t *ap, uint8_t *dp, uint8_t *mp, uint32_t lenT,
                                uint32_t lenH, uint32_t lenW, uint32_t heads,
-                               uint32_t strideQk, uint32_t strideV, float scale)
+                               uint32_t strideQk, uint32_t strideV, float scale,
+    float kAbsMax)
 {
     na3d_mm<<<blockDim, nullptr, stream>>>(qp, kp, vp, op, scp, wp, ap, dp, mp,
                                            lenT, lenH, lenW, heads, strideQk, strideV,
-                                           scale);
+                                           scale, kAbsMax);
 }

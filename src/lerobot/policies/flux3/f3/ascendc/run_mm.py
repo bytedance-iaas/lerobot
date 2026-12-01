@@ -23,6 +23,7 @@ W = int(os.environ.get("W", "128")); HEADS = int(os.environ.get("HEADS", "1"))
 SHAPE = (1, T, H, W, HEADS, D)
 SCALE = 0.125
 PH = int(os.environ.get("PH", "3"))
+BANDFULL = os.environ.get("BANDFULL", "0") != "0"
 CHECKN = int(os.environ.get("CHECKN", "100000"))
 card = None
 for c in range(16):
@@ -32,6 +33,16 @@ for c in range(16):
     if int(u[0].split(":")[1].strip()) <= 6: card = c; break
 if card is None: sys.exit("ABORT 无空卡")
 print(f"PH={PH} 用卡 {card}", flush=True); dev = torch.device(f"npu:{card}")
+# set_device is not optional. na3d_mm_launch binds to the CALLING THREAD's current
+# device, which defaults to 0, while current_stream(card) hands back card `card`'s
+# stream. Pick anything but card 0 and the kernel runs on 0 while the tensors live on
+# `card` -- sc stays at its initial NaN and every output element is NaN, with
+# "max err = 0.0000e+00" printed next to it. Every measurement before this line was
+# saved only by an outer guard pinning ASCEND_RT_VISIBLE_DEVICES=0, which made the
+# harness see one card and choose 0. Remove that guard and the numbers go silently wrong.
+torch_npu.npu.set_device(card)
+assert torch_npu.npu.current_device() == card, (
+    f"current device {torch_npu.npu.current_device()} != chosen card {card}")
 # 这一行原来写死 /data/dongmao-dev/ascendc/libna3dmm.so,而所有构建都输出到
 # ascendc_sv/ —— 于是每次 build 都没生效,跑的是另一个目录里的旧 .so。四个本该
 # 不同的变体"行为完全一致",NV=80 和 NV=128"算术翻倍不要钱",全都出自这一行:
@@ -48,8 +59,31 @@ if _age > float(os.environ.get("SO_MAX_AGE", "900")):
     raise SystemExit(
         f"FATAL .so 已有 {_age:.0f} 秒,超过 SO_MAX_AGE —— 拒绝用陈旧产物测量。"
         f"\n  先重新构建,或显式放宽 SO_MAX_AGE。")
+# 年龄只能判"老",判不了"不是这份源码"。实测过的失败形态:构建失败 -> 上一次的
+# .so 还在 -> 四个 arm 各自打印了同一个旧二进制的时间,而它刚构建过、年龄门禁放行。
+# 两条因果门禁:
+#   a) .so 必须比源码和 build.sh 都新
+_sodir = os.path.dirname(_SO) or "."
+for _dep in ("na3d_mm.cpp", "build.sh"):
+    _dp = os.path.join(_sodir, _dep)
+    if os.path.exists(_dp) and os.path.getmtime(_dp) > os.path.getmtime(_SO):
+        raise SystemExit(
+            f"FATAL {_dep} 比 .so 新 —— 构建没成功,或根本没重新构建。拒绝测量。")
+#   b) 调用者显式设过的旋钮,必须和 .so.flags 里记的一致。没设的不检查,
+#      这样就不用在两处重复默认值(重复默认值本身是个 bug 农场)。
+_fl = _SO + ".flags"
+if os.path.exists(_fl):
+    _built = dict(l.split("=", 1) for l in open(_fl).read().split() if "=" in l)
+    _bad = {k: (os.environ[k], _built[k]) for k in _built
+            if k in os.environ and os.environ[k] != _built[k]}
+    if _bad:
+        raise SystemExit("FATAL .so 的构建旗标和本次请求不一致 —— 测的不是你要的那个:\n  "
+                         + "\n  ".join(f"{k}: 请求 {a}, .so 实为 {b}" for k, (a, b) in _bad.items()))
+    print(f".so 旗标核对通过 ({len(_built)} 项)")
+else:
+    print("警告: 没有 .so.flags,无法核对构建旗标(旧 build.sh?)")
 lib = ctypes.CDLL(_SO)
-lib.na3d_mm_launch.argtypes = [ctypes.c_uint32, ctypes.c_void_p]+[ctypes.c_void_p]*9+[ctypes.c_uint32]*6+[ctypes.c_float]
+lib.na3d_mm_launch.argtypes = [ctypes.c_uint32, ctypes.c_void_p]+[ctypes.c_void_p]*9+[ctypes.c_uint32]*6+[ctypes.c_float]*2
 torch.manual_seed(0)
 groups = W // TILE_M
 items = T*H*groups*HEADS
@@ -69,8 +103,15 @@ with torch.no_grad():
     assert v.stride(3) == 3 * HEADS * D, (v.stride(), 3*HEADS*D)
     assert q.stride(3) == HEADS * D, (q.stride(), HEADS*D)
     out = torch.full(SHAPE, float("nan"), device=dev, dtype=torch.bfloat16)
-    sc  = torch.full((CORES*SLICES*TILE_M*STRIP,), float("nan"), device=dev, dtype=torch.float32)
-    wt  = torch.zeros((CORES*SLICES*TILE_M*STRIP,), device=dev, dtype=torch.bfloat16)
+    # 尾部填充 SLOT_W 个 float:BANDFULL 每槽读 8 个而窗口只有 KS=5,最后一行最多
+    # 越读 3 个。值无所谓(bmask 把那几个 lane 打成 NEG -> exp = 0),但地址必须在界内 ——
+    # 越界读在这类 kernel 上既不报错也不报告,直到某天报。
+    sc  = torch.full((CORES*SLICES*TILE_M*STRIP + 8,), float("nan"), device=dev, dtype=torch.float32)
+    # BANDFULL 下权重 scratch 按 (核, w 组) 分区:带状只写窗口内那 KS 列,窗口外必须
+    # 是零,而同一个核上一项若属于另一个 w 组,就在"本项窗口外"留了非零权重。
+    # 分区把两组隔开。乘数就是 groups,与 kernel 的 wBase 算式一致。
+    wt  = torch.zeros((CORES*(groups if BANDFULL else 1)*SLICES*TILE_M*STRIP,),
+                      device=dev, dtype=torch.bfloat16)
     ac  = torch.zeros((CORES*TILE_M*OUTN,), device=dev, dtype=torch.float32)
     dn  = torch.full((CORES*TILE_M,), float("nan"), device=dev, dtype=torch.float32)
     MASKV = float(os.environ.get("MASKV", "-1.0e4"))
@@ -80,28 +121,46 @@ with torch.no_grad():
         for i in range(TILE_M):
             lo = min(max(w0_+i-2,0), W-KS) - first_
             mk[gi,i,lo:lo+KS] = 0.0
-    mkd = mk.reshape(-1).to(dev)
+    if BANDFULL:
+        # 带状形式下 mask 退化成常量:w 方向的钳位已经被 lo(i) 吸收进"这一行窗口内的
+        # 那 5 个值"里了,所以每个 8 float 的槽位就是 [0,0,0,0,0,NEG,NEG,NEG] —— 与 w 组
+        # 和行号都无关。kernel 每核读一次,不是每项。
+        SLOT_W, SLOT_N = 8, 32
+        band_mk = torch.full((TILE_M, SLOT_N*SLOT_W), MASKV, dtype=torch.float32)
+        band_mk.view(TILE_M, SLOT_N, SLOT_W)[:, :, :KS] = 0.0
+        mkd = band_mk.reshape(-1).to(dev)
+    else:
+        mkd = mk.reshape(-1).to(dev)
     strideQk = q.stride(3)
     strideV = v.stride(3)
     print(f"布局: strideQk={strideQk}  strideV={strideV}  (真实 trace 是 256 / 768)")
+    KABS = k.abs().max().float().item()  # 上界用;SHIFT=1 时 kernel 不读
     st = torch_npu.npu.current_stream(card).npu_stream
     lib.na3d_mm_launch(CORES, ctypes.c_void_p(st),
         *[ctypes.c_void_p(x.data_ptr()) for x in (q,k,v,out,sc,wt,ac,dn,mkd)],
-        T,H,W,HEADS,strideQk,strideV,SCALE)
+        T,H,W,HEADS,strideQk,strideV,SCALE,KABS)
     torch.npu.synchronize()
     # 计时模式。口径照 950PR skill §1:不开 profiler,跑 50 次丢掉前 10 次。
     # 这是内部参考数,用来判断这条路还值不值得继续重构 —— 协议还没对称,
     # 按 flag 协议文档的规矩它不进任何对比表。
+    if PH == 30:
+        # 定位用:kernel 在 PH=30 把 rmax 倒进 den、band 的头 rows 个值倒进 acc。
+        dnc = dn.reshape(CORES, TILE_M).cpu(); acv = ac.reshape(CORES, TILE_M, OUTN).cpu()
+        print(f"rmax[core0, 行0..7] = {[f'{x:.3e}' for x in dnc[0,:8].tolist()]}")
+        print(f"band[core0, lane0..19] = {[f'{x:.3e}' for x in acv[0,0,:20].tolist()]}")
+        print(f"band 头 {TILE_M} 个 lane 里 < -1e30 的比例 = "
+              f"{float((acv[0,0,:TILE_M] < -1e30).float().mean()):.3f}")
+        raise SystemExit(0)
     if os.environ.get("TIME") == "1":
         import time, statistics
         ptrs = [ctypes.c_void_p(x.data_ptr()) for x in (q,k,v,out,sc,wt,ac,dn,mkd)]
         for _ in range(10):
-            lib.na3d_mm_launch(CORES, ctypes.c_void_p(st), *ptrs, T,H,W,HEADS,strideQk,strideV,SCALE)
+            lib.na3d_mm_launch(CORES, ctypes.c_void_p(st), *ptrs, T,H,W,HEADS,strideQk,strideV,SCALE,KABS)
         torch.npu.synchronize()
         ts = []
         for _ in range(50):
             t0 = time.perf_counter()
-            lib.na3d_mm_launch(CORES, ctypes.c_void_p(st), *ptrs, T,H,W,HEADS,strideQk,strideV,SCALE)
+            lib.na3d_mm_launch(CORES, ctypes.c_void_p(st), *ptrs, T,H,W,HEADS,strideQk,strideV,SCALE,KABS)
             torch.npu.synchronize()
             ts.append(time.perf_counter() - t0)
         ss = sorted(ts)
@@ -267,6 +326,23 @@ with torch.no_grad():
                 ex_ = torch.exp(flat - rmx[:,None]).reshape(TILE_M,nS,STRIP)
                 ea = max(ea, (acv[it,:,:D] - torch.einsum('msw,swd->md', ex_, vs_)).abs().max().item())
                 ed = max(ed, (dnv[it] - ex_.sum(dim=(1,2))).abs().max().item())
+        if os.environ.get("QKDUMP") == "1":
+            # 第 0 片两条路都算过:sc 是 GM 原路(参考),mkd 是 L1 绕道(待查)。
+            N = TILE_M * STRIP
+            ref  = sc[:N].reshape(TILE_M, STRIP).cpu()
+            got_ = mkd[:N].reshape(TILE_M, STRIP).cpu()
+            d = (got_ - ref).abs()
+            print(f"[QKDUMP] 第 0 片对拍  max|绕道-参考| = {d.max().item():.4e}"
+                  f"   nan(绕道) = {int(got_.isnan().sum())}")
+            # 值对而位置乱 -> 排序后相等。这一条把 NZ 布局和"算错/没落地"分开。
+            sa = torch.sort(got_.reshape(-1)).values
+            sb = torch.sort(ref.reshape(-1)).values
+            print(f"[QKDUMP] 排序后 max 差 = {(sa-sb).abs().max().item():.4e}"
+                  f"   (≈0 => 值全对、只是位置不同 => NZ 分形布局)")
+            idx = (d > 1e-3).nonzero()
+            print(f"[QKDUMP] 不同的元素 {idx.shape[0]}/{N}")
+            for r_, c_ in idx[:4].tolist():
+                print(f"           [{r_:2d},{c_:2d}] 绕道={got_[r_,c_].item():+.4f} 参考={ref[r_,c_].item():+.4f}")
         print(f"最终输出: max err = {emax:.4e}  mean = {esum/max(ecnt,1):.4e}  nan = {nanc}"
               f"   (校验 {nchk}/{items} 项)")
         if not ONE_PER_CORE:
@@ -307,4 +383,4 @@ with torch.no_grad():
         if ONE_PER_CORE:
             print(f"  拆解:  PV 累加 acc err = {ea:.4e}      分母 den err = {ed:.4e}")
             print(f"  acc 用到的列之外(应为 0): |max| = {acv[:items,:,D:].abs().max().item():.4e}")
-        print("\n" + ("✓ PH3 全链路正确" if nanc == 0 and e.max().item() < 0.05 else "✗ PH3 有错"))
+        print("\n" + ("✓ PH3 全链路正确" if nanc == 0 and emax < 0.05 else "✗ PH3 有错"))
