@@ -6,6 +6,7 @@ charts create everything they need — with one deliberate exception: credential
 a Secret you make first, on the console's own **密钥 (Secret)** page, which needs no shell either.
 
 `values.yaml` therefore ships **installable-anywhere defaults**, not our deployment:
+
 - `image.tag` is empty and required. The chart deliberately does not track the image: the
   pipeline tags every build with its commit sha and publishes no `latest`, so pinning one here
   would mean republishing the chart for every build. Chart version and image version are
@@ -22,16 +23,16 @@ a Secret you make first, on the console's own **密钥 (Secret)** page, which ne
 - `nodeSelector: {}` — the GPU request schedules the pod. A hostname from our cluster would
   leave it Pending forever on yours.
 - `apig.enabled: false` — the console works in-cluster without it. Turn it on when you know which
-  gateway to use: `create: false` + `existingId` adopts one from the APIG console, `create: true`
-  + `subnetIds` provisions a new one. ⚠️ A provisioned gateway is deleted by `helm uninstall`,
-  taking its `*.volceapi.com` domain with it.
+  gateway to use: `create: false` + `existingId` adopts one from the APIG console, while
+  `create: true` + `subnetIds` provisions a new one. ⚠️ A provisioned gateway is deleted by
+  `helm uninstall`, taking its `*.volceapi.com` domain with it.
 
   **Both modes install in one step.** They bind from opposite sides, which is why:
 
-  | | binds by | renders an APIGInstance |
-  |---|---|---|
+  |                 | binds by                                                       | renders an APIGInstance              |
+  | --------------- | -------------------------------------------------------------- | ------------------------------------ |
   | `create: false` | `loadbalancer-id` annotation on the Ingress, from `existingId` | no — the adopted gateway has its own |
-  | `create: true` | the APIGInstance watching this namespace and ingress class | yes |
+  | `create: true`  | the APIGInstance watching this namespace and ingress class     | yes                                  |
 
   So with `create: true` the gateway's id never has to come back into values, and it must not:
   writing `existingId` sets `spec.id`, which the CRD treats as immutable, and every later upgrade
@@ -44,6 +45,7 @@ a Secret you make first, on the console's own **密钥 (Secret)** page, which ne
   Kubernetes** — not in the CRD status, not on the Ingress. Read it from the APIG console. For
   anything long-lived, bind your own domain there and CNAME it, so the URL survives the
   gateway.
+
 - `livekit.nodeIp` may be left empty: an init container waits for this chart's own CLB to be
   assigned a public IP and passes it to the server. Set it explicitly to skip the wait — the
   init container and its RBAC then disappear from the release.
@@ -61,8 +63,8 @@ Setting `nodeIp` explicitly skips it, and the ServiceAccount/Role go with it.
 
 ⚠️ **It cannot be discovered by STUN, and getting it wrong fails misleadingly**: signalling
 connects, the call looks alive, media never flows. LiveKit's `use_external_ip` finds the address
-by STUN — that is the pod's *egress* IP, which on this cluster measured 124.174.58.65 while the
-CLB's *ingress* IP was 115.190.7.216. Two different addresses; nothing listens on the egress one.
+by STUN — that is the pod's _egress_ IP, which on this cluster measured 124.174.58.65 while the
+CLB's _ingress_ IP was 115.190.7.216. Two different addresses; nothing listens on the egress one.
 
 If the address matters long-term, allocate an EIP yourself and bind the CLB to it: `nodeIp` is
 then known before the first install and survives re-creating the release.
@@ -96,10 +98,10 @@ existed on one laptop, and the two console StatefulSets were kept in sync by edi
 they turned out to be identical apart from the name, which is what one chart plus two values
 files is for.
 
-| chart | deploys | notes |
-|---|---|---|
-| `lerobot-agent-console` | console StatefulSet + headless Service | dev and test are the **same chart**, differing only by `nameOverride` |
-| `livekit` | LiveKit SFU: Deployment + ConfigMap + its own public CLB | **shared by both consoles** — see below |
+| chart                   | deploys                                                  | notes                                                                 |
+| ----------------------- | -------------------------------------------------------- | --------------------------------------------------------------------- |
+| `lerobot-agent-console` | console StatefulSet + headless Service                   | dev and test are the **same chart**, differing only by `nameOverride` |
+| `livekit`               | LiveKit SFU: Deployment + ConfigMap + its own public CLB | **shared by both consoles** — see below                               |
 
 ## Install / upgrade
 
@@ -183,7 +185,7 @@ goes back down.
 `helm.sh/chart` labels there breaks every upgrade — extra labels belong on metadata.
 
 **Check with an apply dry-run, not `kubectl diff`.** `kubectl diff` writes an immutable-field
-rejection to *stderr* and exits 2, so a pipeline that discards stderr reports "no differences"
+rejection to _stderr_ and exits 2, so a pipeline that discards stderr reports "no differences"
 for a change the cluster will not accept:
 
 ```bash
@@ -241,9 +243,11 @@ The push refuses a version already in the registry (`ALLOW_OVERWRITE=1` to overr
 same rule `scripts/check-chart-version.sh` enforces against git, asked of the registry instead, so
 it still holds in a shallow CI clone where no base ref resolves.
 
-The chart is named after the product, so it lands in the **same repo as the image**
-(`physicalai/lerobot-agent-console`). They coexist: image tags are 40-char commit SHAs, chart
-tags are semver. Bump `version:` in `Chart.yaml` for any template change — pushing over an
+The chart is named after the product, so it lands in `physicalai/lerobot-agent-console` on the
+chart registry (`ai-containers`). The **image** of that same name is on a different registry
+(`iaas-us`) -- they shared a repo only during 2026-08-14..09-10, and `values.yaml` still pointed at
+ai-containers until 2026-12-02, which made every image built after that window unpullable. Chart
+tags are semver; image tags are 40-char commit SHAs. Bump `version:` in `Chart.yaml` for any template change — pushing over an
 existing version is how you get two different charts answering to one number.
 
 Credentials come from the macOS keychain (`credsStore`), so `auths` in the config JSON is empty

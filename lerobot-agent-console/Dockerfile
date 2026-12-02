@@ -14,11 +14,16 @@
 #     --build-arg VARIANT=npu \
 #     --output type=image,name=<registry>/lerobot-agent-console:<tag>,push=true,compression=gzip,oci-mediatypes=true \
 #     .
-# ⚠️ iaas-us, NOT ai-containers. The base images live in one registry and the images built from
-# them are pushed to the other; they are not interchangeable. Verified 2026-08-26 with
-# `oras manifest fetch`: physicalai/lerobot:18cd48ce exists on iaas-us only, and
-# physicalai/lerobot-agent-console exists on ai-containers only. A blanket registry rename put
-# this line on ai-containers and CI failed at FROM (run 957327e9).
+# ⚠️ iaas-us, NOT ai-containers. A blanket registry rename once put this line on
+# ai-containers and CI failed at FROM (run 957327e9). Re-checked 2026-12-02 with `oras manifest
+# fetch`: physicalai/lerobot and physicalai/lerobot-npu -- the two bases below -- are on iaas-us.
+# The console image this file BUILDS is on iaas-us too (2026-07-23 through today, 150 tags). The
+# 2026-08-26 note here used to say the console image was on ai-containers *only*, and the earlier
+# sentence that the two registries hold the bases and the outputs separately followed from that;
+# both were a snapshot of a four-week window (ai-containers has console tags for 2026-08-14..09-10
+# and nothing since, 13 in all). The chart's default repository was still set from that window --
+# so it could not pull any image built after it -- and is fixed in this same commit.
+# Where an image lives is a fact with a date: re-check it, do not inherit it.
 # One console source, two accelerators. Both bases are OUR OWN lerobot images, whose tag is the
 # source commit and therefore changes on every build -- so they are pinned HERE, in git, where a
 # bump is a reviewable commit. CP has no API to create or update a pipeline, so anything carried
@@ -27,8 +32,8 @@
 # external images -- nvidia/cuda, quay.io ascend/cann -- that move a few times a year.)
 #
 # Only the selected stage is pulled; the other is resolved for its manifest and then dropped.
-ARG BASE_CUDA=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot:a90e5073a989a87f772e4e47b0047f37d89dd1f4
-ARG BASE_NPU=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-npu:a90e5073a989a87f772e4e47b0047f37d89dd1f4
+ARG BASE_CUDA=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot:caf93fa8a240760dedfe740beb954e05c5d2fcf3
+ARG BASE_NPU=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-npu:caf93fa8a240760dedfe740beb954e05c5d2fcf3
 ARG VARIANT=cuda
 
 FROM ${BASE_CUDA} AS base-cuda
