@@ -6,6 +6,11 @@
 
 **增强后的 LeRobot 开源代码**（含下述所有增强）：[bytedance-iaas/lerobot @ release\_v1](https://github.com/bytedance-iaas/lerobot/tree/release_v1)。
 
+**本次更新**：
+
+- LeRobot 已 rebase 到 **v0.7.0**。
+- 优化了部分针对**昇腾 NPU** 的算子。
+
 ---
 
 ## 一、对 LeRobot 的能力增强
