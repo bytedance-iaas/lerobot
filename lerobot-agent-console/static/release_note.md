@@ -4,8 +4,6 @@
 
 **基线版本**：LeRobot **v0.7.0**
 
-**增强后的 LeRobot 开源代码**（含下述所有增强）：[bytedance-iaas/lerobot @ release\_v1](https://github.com/bytedance-iaas/lerobot/tree/release_v1)。
-
 **本次更新**：
 
 - LeRobot 已 rebase 到 **v0.7.0**。
