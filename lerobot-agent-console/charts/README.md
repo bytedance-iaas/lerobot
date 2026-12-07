@@ -244,10 +244,11 @@ same rule `scripts/check-chart-version.sh` enforces against git, asked of the re
 it still holds in a shallow CI clone where no base ref resolves.
 
 The chart is named after the product, so it lands in `physicalai/lerobot-agent-console` on the
-chart registry (`ai-containers`). The **image** of that same name is on a different registry
-(`iaas-us`) -- they shared a repo only during 2026-08-14..09-10, and `values.yaml` still pointed at
-ai-containers until 2026-12-02, which made every image built after that window unpullable. Chart
-tags are semver; image tags are 40-char commit SHAs. Bump `version:` in `Chart.yaml` for any template change — pushing over an
+chart registry (`ai-containers`) -- the **same repo** the release pipeline pushes the release image
+to. Chart tags are semver (`0.4.8`, `0.5.2`, `0.6.0`); image tags are 40-char commit SHAs. Both
+kinds live side by side there, which is legal for OCI artifacts and is why `oras repo tags` on that
+repo returns a mix. The dev pipeline publishes its images to a different registry (`iaas-us`), so a
+dev deploy overrides `image.repository`; the chart's default names the release registry. Bump `version:` in `Chart.yaml` for any template change — pushing over an
 existing version is how you get two different charts answering to one number.
 
 Credentials come from the macOS keychain (`credsStore`), so `auths` in the config JSON is empty

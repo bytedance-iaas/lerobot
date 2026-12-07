@@ -14,13 +14,26 @@
 nameOverride: ""
 
 image:
-  # iaas-us, NOT ai-containers. ai-containers carries console images only for 2026-08-14..09-10
-  # (13 tags); iaas-us has them from 2026-07-23 to today (150 tags), including every build since
-  # November. This default pointed at ai-containers until 2026-12-02, so the chart could not pull
-  # ANY image built after 2026-09-10 -- the tag resolved and ImagePullBackOff was the only symptom.
-  # The chart REGISTRY (HELM_REGISTRY_HOST in scripts/publish_charts.sh) is still ai-containers;
-  # chart and image no longer share a repo. Verify with `oras manifest fetch` before changing.
-  repository: iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-agent-console
+  # ai-containers, because THIS CHART is published by the release pipeline and so is the image it
+  # should default to. Two pipelines build this console into two registries:
+  #
+  #   lerobot-agent-console-release  workspace physicalai_release  -> ai-containers  (release only)
+  #   build-lerobot-agent-console    workspace physicalai          -> iaas-us        (every commit)
+  #
+  # Only the release pipeline publishes the chart (its `publish-charts` task runs
+  # scripts/publish_charts.sh), into THIS SAME repo as semver tags beside the release image's sha
+  # tags. A chart pulled from ai-containers must therefore name the image in ai-containers.
+  #
+  # ⚠️ Do not read the tag counts as staleness. ai-containers has ~13 tags and iaas-us ~150 because
+  # the release pipeline runs at release time while the dev one runs on every commit -- not because
+  # ai-containers is dead. 2026-12-02 I set this to iaas-us on exactly that misreading, having
+  # looked at the dev pipeline and not the one that publishes the chart; `ef38edc505…`, the image
+  # the cluster was actually running, came from ai-containers. Check WHICH pipeline publishes an
+  # artifact before concluding where it lives.
+  #
+  # For a dev-built image, override at deploy time:
+  #   --set image.repository=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-agent-console
+  repository: ai-containers-cn-beijing.cr.volces.com/physicalai/lerobot-agent-console
   # REQUIRED, and deliberately empty: the chart does not track the image. The pipeline tags every
   # build with its commit sha (there is no `latest`), so a hardcoded tag here means republishing
   # the chart for every build — the chart version and the image version are not the same thing
@@ -28,7 +41,9 @@ image:
   #
   # Pass it at deploy time: `--set image.tag=<sha>`, or edit this line in the values box on the
   # VKE console's Helm page. Find the sha in the CP pipeline's build record, or list them:
-  #   oras repo tags iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-agent-console
+  #   oras repo tags ai-containers-cn-beijing.cr.volces.com/physicalai/lerobot-agent-console
+  # (that repo mixes semver chart tags with sha image tags -- the 40-char ones are images;
+  #  swap the host for iaas-us to list the dev pipeline's builds instead)
   # ⚠️ Verify the tag exists before deploying — a sha that was never built gives
   # ImagePullBackOff, and if you have just deleted the PVC there is nothing to roll back to.
   tag: ""
