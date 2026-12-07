@@ -14,15 +14,29 @@
 #     --build-arg VARIANT=npu \
 #     --output type=image,name=<registry>/lerobot-agent-console:<tag>,push=true,compression=gzip,oci-mediatypes=true \
 #     .
-# ⚠️ iaas-us, NOT ai-containers. A blanket registry rename once put this line on
-# ai-containers and CI failed at FROM (run 957327e9). Re-checked 2026-12-02 with `oras manifest
-# fetch`: physicalai/lerobot and physicalai/lerobot-npu -- the two bases below -- are on iaas-us.
-# The console image this file BUILDS is on iaas-us too (2026-07-23 through today, 150 tags). The
-# 2026-08-26 note here used to say the console image was on ai-containers *only*, and the earlier
-# sentence that the two registries hold the bases and the outputs separately followed from that;
-# both were a snapshot of a four-week window (ai-containers has console tags for 2026-08-14..09-10
-# and nothing since, 13 in all). The chart's default repository was still set from that window --
-# so it could not pull any image built after it -- and is fixed in this same commit.
+# ⚠️ The two BASES below are on iaas-us, NOT ai-containers. A blanket registry rename once put
+# them on ai-containers and CI failed at FROM (run 957327e9). ai-containers has no lerobot base
+# repo at all -- `oras repo tags` on it returns "not found".
+#
+# Bases come from iaas-us even for a RELEASE build, by decision (2026-12-07). The console is built
+# by two pipelines into two registries, and only the bases are shared:
+#
+#   lerobot-agent-console-release  ws physicalai_release  release_v2  -> ai-containers
+#   build-lerobot-agent-console    ws physicalai          dev_v2      -> iaas-us
+#
+# The bases themselves are built only on the dev side -- `build-lerobot` (docker/Dockerfile.user)
+# and `build-lerobot-npu` (docker/Dockerfile.npu), both into iaas-us. physicalai_release has no
+# base-image pipeline and is not getting one: a release reuses the lerobot / lerobot-npu image
+# already built. So a release's base tag is a dev_v2 commit, not the release commit -- that is
+# intended, not drift. Keep the pin at a commit whose src/lerobot and docker/ match the release
+# tree (verify with `git diff --name-only <base-tag> HEAD -- src/lerobot docker`; the pin below is
+# zero-diff against release_v2's freeze point ed82566c5e4e052d772084279ef1ae25a19243ab).
+#
+# ⚠️ Do not read a registry's tag count as staleness. ai-containers holds ~13 console tags and
+# iaas-us ~150 because release runs at release time while dev runs on every commit. On 2026-12-02
+# I read the small number as a dead registry and repointed the chart at iaas-us; the image the
+# cluster was actually running, ef38edc505…, was an ai-containers tag. Check WHICH pipeline
+# publishes an artifact before concluding where it lives.
 # Where an image lives is a fact with a date: re-check it, do not inherit it.
 # One console source, two accelerators. Both bases are OUR OWN lerobot images, whose tag is the
 # source commit and therefore changes on every build -- so they are pinned HERE, in git, where a
