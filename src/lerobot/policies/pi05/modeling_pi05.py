@@ -467,6 +467,7 @@ class PaliGemmaWithExpertModel(
         self.npu_fused_rope = getattr(config, "npu_fused_rope", False)
         self.npu_fused_attention = getattr(config, "npu_fused_attention", True)
         npu_fused_rms_norm = getattr(config, "npu_fused_rms_norm", True)
+        self.vision_tower_bf16 = getattr(config, "vision_tower_bf16", False)
 
         # VLM MLP FP8 (Transformer Engine). Recipe is built once here; the swap happens after
         # the model is materialized in its final dtype (see below). All no-ops unless enabled.
@@ -548,12 +549,21 @@ class PaliGemmaWithExpertModel(
         # Keep full vision path in float32 so we never toggle (toggle causes optimizer
         # "same dtype" error). Saves memory vs full float32; more memory than only 3 params.
         params_to_keep_float32 = [
-            "vision_tower",
-            "multi_modal_projector",
             "input_layernorm",
             "post_attention_layernorm",
             "model.norm",
         ]
+        if not getattr(self, "vision_tower_bf16", False):
+            # f0d2b37be ("bump transformers v5") widened this from three embedding tensors to the
+            # whole vision path. On Ascend that is expensive: fp32 matmul measures 23.5 TFLOP/s
+            # against 354 for bf16 on a 950PR, so pi05's vision tower -- 15.6% of the step's
+            # FLOPs -- ate 62% of device time. `vision_tower_bf16=True` restores the older
+            # behaviour and measured 2.40x on a single card at batch 32 (3.21 s -> 1.34 s).
+            params_to_keep_float32 = [
+                "vision_tower",
+                "multi_modal_projector",
+                *params_to_keep_float32,
+            ]
 
         for name, param in self.named_parameters():
             if any(selector in name for selector in params_to_keep_float32):
@@ -583,10 +593,12 @@ class PaliGemmaWithExpertModel(
         frame_mask: torch.Tensor | None = None,
         temporal_attention_every: int = 4,
     ):
-        # Vision tower and multi_modal_projector are kept in float32 (params_to_keep_float32).
+        # The vision path is float32 unless `vision_tower_bf16` lets it follow `dtype`
+        # (params_to_keep_float32), so feed it whatever the tower actually holds.
         out_dtype = image.dtype
-        if image.dtype != torch.float32:
-            image = image.to(torch.float32)
+        vision_dtype = next(self.paligemma.model.vision_tower.parameters()).dtype
+        if image.dtype != vision_dtype:
+            image = image.to(vision_dtype)
         if image.ndim == 5:
             if frame_mask is None:
                 frame_mask = torch.ones(image.shape[:2], dtype=torch.bool, device=image.device)

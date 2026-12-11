@@ -104,6 +104,7 @@ class PI05Config(PreTrainedConfig):
     npu_fused_attention: bool = True  # Use torch_npu.npu_fusion_attention instead of eager attention
     reuse_rope_embeddings: bool = False  # Reuse cos/sin across layers of one joint forward
     npu_fused_rope: bool = False  # Preserve eager rounding in fused NPU rotary forward/backward
+    vision_tower_bf16: bool = False  # Let the vision path follow `dtype` instead of pinning it to fp32
     compile_model: bool = False  # Whether to use torch.compile for model optimization
     compile_mode: str = "max-autotune"  # Torch compile mode
     device: str | None = None  # Device to use for the model (None = auto-detect)
