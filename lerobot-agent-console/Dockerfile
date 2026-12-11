@@ -77,14 +77,47 @@ ENV UV_DEFAULT_INDEX=${PIP_INDEX_URL} \
 # deployed pod stay on the VKE-local mirror. Host-only rewrite, in the classic
 # sources.list and the deb822 sources.list.d/debian.sources, so whatever
 # suite/components the base pins still resolve. Debian paths (/debian,
-# /debian-security) — NOT ubuntu-*: the base image is Debian, not Ubuntu.
+# /debian-security) — NOT ubuntu-*: the CUDA base is Debian, not Ubuntu.
+#
+# ⚠️ The two bases are different distros now. c367cddd3 moved docker/Dockerfile.npu onto
+# `-openeuler24.03-` (for rdma-core >= 50, which carries the xscale provider these cards
+# need), so VARIANT=npu has dnf and no apt at all. Every system-package step below has to
+# branch; the apt side is left byte-identical so the CUDA image does not move. Checked in
+# an openEuler 24.03 SP4 container against the OS/update/everything/EPOL repos this base
+# uses: wget 1.21.4, jq 1.8.0, rsync 3.2.7, openssh 9.6p1 (`openssh-clients`, WITH the s),
+# xz 5.4.x -- and xz is NOT optional: both .debs below are data.tar.xz and tar shells out
+# to the xz binary, which the base image does not ship (a dry run in an openEuler container
+# failed exactly there: `tar (child): xz: Cannot exec`),
+# ca-certificates already installed -- but NO ripgrep and NO aria2 in any repo, so those
+# two come from elsewhere (below). `ar` is not in the base image either, but gcc requires
+# binutils >= 2.31 and Dockerfile.npu installs gcc, so it is there by the time this runs.
 ARG APT_MIRROR=https://mirrors.volces.com
-RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
-      [ -f "$f" ] && sed -i -E "s#https?://(mirrors\.aliyun\.com|deb\.debian\.org|security\.debian\.org)#${APT_MIRROR}#g" "$f" || true; \
-    done; \
-    apt-get update \
-    && apt-get install -y --no-install-recommends ripgrep ca-certificates wget jq aria2 \
-    && rm -rf /var/lib/apt/lists/*
+# ripgrep is not packaged for openEuler, so take upstream's static musl build -- no libc or
+# distro coupling, and the sha256 comes from GitHub's own release metadata. GitHub is not
+# reachable from the build network; ghfast.top is the proxy already proven in
+# docker/Dockerfile.npu (triton-ascend wheel + TileLang clone). GH_PROXY= restores direct.
+ARG GH_PROXY=https://ghfast.top/
+ARG RIPGREP_VERSION=16.0.0
+ARG RIPGREP_SHA256=54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0
+RUN if command -v apt-get >/dev/null 2>&1; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i -E "s#https?://(mirrors\.aliyun\.com|deb\.debian\.org|security\.debian\.org)#${APT_MIRROR}#g" "$f" || true; \
+      done; \
+      apt-get update \
+      && apt-get install -y --no-install-recommends ripgrep ca-certificates wget jq aria2 \
+      && rm -rf /var/lib/apt/lists/*; \
+    else \
+      dnf install -y ca-certificates wget jq xz \
+      && dnf clean all \
+      && d="ripgrep-${RIPGREP_VERSION}-x86_64-unknown-linux-musl" \
+      && curl -fsSL -o "/tmp/$d.tar.gz" \
+           "${GH_PROXY}https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/$d.tar.gz" \
+      && echo "${RIPGREP_SHA256}  /tmp/$d.tar.gz" | sha256sum -c - \
+      && tar -xzf "/tmp/$d.tar.gz" -C /tmp \
+      && install -m 0755 "/tmp/$d/rg" /usr/local/bin/rg \
+      && rm -rf "/tmp/$d" "/tmp/$d.tar.gz" \
+      && rg --version >/dev/null; \
+    fi
 
 # --- pod-to-pod ssh (multi-node training: checkpoint scp master->workers) ----- #
 # All console pods run this SAME image, so ONE build-time keypair whose pubkey is in the
@@ -95,9 +128,18 @@ RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
 # StrictHostKeyChecking off because pod host keys regenerate on every restart.
 # rsync too: for the multi-node checkpoint copy it beats scp — resumable, delta-only on
 # re-sync, --partial survives a dropped link, and -P shows progress on multi-GB checkpoints.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-server openssh-client rsync \
-    && rm -rf /var/lib/apt/lists/* \
+# openEuler spells the client package `openssh-clients`, and its openssh-server rpm does
+# NOT generate host keys at install time the way Debian's postinst does -- `ssh-keygen -A`
+# covers that here rather than leaving sshd to fail on first start in the pod.
+RUN if command -v apt-get >/dev/null 2>&1; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends openssh-server openssh-client rsync \
+      && rm -rf /var/lib/apt/lists/*; \
+    else \
+      dnf install -y openssh-server openssh-clients rsync \
+      && dnf clean all \
+      && ssh-keygen -A; \
+    fi \
     && mkdir -p /run/sshd /root/.ssh \
     && ssh-keygen -t ed25519 -N "" -f /root/.ssh/id_ed25519 \
     && cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys \
@@ -118,9 +160,19 @@ RUN apt-get update \
 #                       link_layer (RoCE vs IB) and GIDs from inside the pod.
 # librdmacm1 is not packaged separately on Debian 13 (rdma-core provides it); NCCL does not
 # need it for the IB transport. Verify with NCCL_DEBUG=INFO showing NET/IB, never assume.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers ibverbs-utils \
-    && rm -rf /var/lib/apt/lists/*
+# On openEuler this is already done: docker/Dockerfile.npu installs rdma-core, which is the
+# single package carrying libibverbs, the providers (including libxscale, the one this
+# platform's cards need) and ibv_devinfo. Installing anything here could only fight that
+# version, so the npu branch just proves the stack is present and fails loudly if it is not
+# -- the silent TCP fallback described above is exactly what must not happen again.
+RUN if command -v apt-get >/dev/null 2>&1; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers ibverbs-utils \
+      && rm -rf /var/lib/apt/lists/*; \
+    else \
+      ldconfig -p | grep -q 'libibverbs\.so' \
+        || { echo 'libibverbs missing: the npu base is expected to install rdma-core' >&2; exit 1; }; \
+    fi
 
 # --- oniond: Volcengine TOS model/dataset downloader (onion-ai-data) ---------- #
 # The skill prefers oniond for external models/datasets (fast, TOS-local, no AK/SK), then
@@ -130,12 +182,39 @@ RUN apt-get update \
 # aria2c_byted -> aria2c. amd64-only, which the CUDA/linux base is.
 ARG ONIOND_MIRROR=http://mirrors.ivolces.com/extra-tools/debian
 ARG ONIOND_DEB=onion-ai-data_2.4.6_amd64.deb
+# On openEuler there is no dpkg-deb and no aria2 in the repos, so: unpack the .deb with
+# `ar x` + tar (a .deb IS an ar archive), and take aria2 from the SAME mirror -- the
+# aria2-byted .deb that oniond declares as its hard dep. That package ships exactly
+# /usr/bin/aria2c_byted, which is the name oniond looks for, so the Debian side's symlink
+# from the system aria2c becomes a real binary here. Both listings were read off the mirror,
+# not assumed: onion-ai-data carries ./usr/bin/{hfd,oniond} and aria2-byted carries
+# ./usr/bin/aria2c_byted.
+ARG ARIA2_DEB=aria2-byted_1.35.0_amd64.deb
 RUN cd /tmp \
     && wget -q "${ONIOND_MIRROR}/pool/main/o/onion-ai-data/${ONIOND_DEB}" -O "${ONIOND_DEB}" \
-    && dpkg-deb -x "${ONIOND_DEB}" /tmp/onion-extract \
+    && mkdir -p /tmp/onion-extract \
+    && if command -v dpkg-deb >/dev/null 2>&1; then \
+         dpkg-deb -x "${ONIOND_DEB}" /tmp/onion-extract; \
+       else \
+         ar x "${ONIOND_DEB}" \
+         && tar -xf data.tar.* -C /tmp/onion-extract \
+         && rm -f debian-binary control.tar.* data.tar.*; \
+       fi \
     && cp /tmp/onion-extract/usr/bin/hfd /tmp/onion-extract/usr/bin/oniond /usr/local/bin/ \
     && chmod +x /usr/local/bin/hfd /usr/local/bin/oniond \
-    && ln -sf /usr/bin/aria2c /usr/local/bin/aria2c_byted \
+    && if [ -x /usr/bin/aria2c ]; then \
+         ln -sf /usr/bin/aria2c /usr/local/bin/aria2c_byted; \
+       else \
+         wget -q "${ONIOND_MIRROR}/pool/main/a/aria2-byted/${ARIA2_DEB}" -O "${ARIA2_DEB}" \
+         && mkdir -p /tmp/aria2-extract \
+         && ar x "${ARIA2_DEB}" \
+         && tar -xf data.tar.* -C /tmp/aria2-extract \
+         && rm -f debian-binary control.tar.* data.tar.* \
+         && install -m 0755 /tmp/aria2-extract/usr/bin/aria2c_byted /usr/local/bin/aria2c_byted \
+         && ln -sf /usr/local/bin/aria2c_byted /usr/local/bin/aria2c \
+         && rm -rf /tmp/aria2-extract "/tmp/${ARIA2_DEB}"; \
+       fi \
+    && aria2c_byted --version >/dev/null \
     && rm -rf /tmp/onion-extract "/tmp/${ONIOND_DEB}" \
     && oniond help >/dev/null 2>&1 || true
 # Default bucket for oniond list/download (override at runtime with -e BUCKET=...).
