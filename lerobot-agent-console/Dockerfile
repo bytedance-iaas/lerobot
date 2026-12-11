@@ -30,7 +30,8 @@
 # already built. So a release's base tag is a dev_v2 commit, not the release commit -- that is
 # intended, not drift. Keep the pin at a commit whose src/lerobot and docker/ match the release
 # tree (verify with `git diff --name-only <base-tag> HEAD -- src/lerobot docker`; the pin below is
-# zero-diff against release_v2's freeze point ed82566c5e4e052d772084279ef1ae25a19243ab).
+# release_v2 itself here: dev_v2 was fast-forwarded to it, so the base is built from this
+# very tree and the diff is empty by construction).
 #
 # ⚠️ Do not read a registry's tag count as staleness. ai-containers holds ~13 console tags and
 # iaas-us ~150 because release runs at release time while dev runs on every commit. On 2026-12-02
@@ -46,8 +47,8 @@
 # external images -- nvidia/cuda, quay.io ascend/cann -- that move a few times a year.)
 #
 # Only the selected stage is pulled; the other is resolved for its manifest and then dropped.
-ARG BASE_CUDA=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot:caf93fa8a240760dedfe740beb954e05c5d2fcf3
-ARG BASE_NPU=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-npu:caf93fa8a240760dedfe740beb954e05c5d2fcf3
+ARG BASE_CUDA=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot:806487583ce3dc2ff79e2a9f3f55312493665d38
+ARG BASE_NPU=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-npu:806487583ce3dc2ff79e2a9f3f55312493665d38
 ARG VARIANT=cuda
 
 FROM ${BASE_CUDA} AS base-cuda
