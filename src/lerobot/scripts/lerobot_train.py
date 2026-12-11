@@ -773,6 +773,24 @@ def train(cfg: TrainPipelineConfig) -> None:
     if cfg.tf32 is not None:
         torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
         torch.backends.cudnn.allow_tf32 = cfg.tf32
+        # Ascend calls the same idea HF32 and puts it behind its own switch, which defaults to
+        # False for matmul (conv already defaults to True). Without this, `tf32` is silently a
+        # no-op on NPU and every fp32 matmul runs at full precision: 23.5 TFLOP/s measured on a
+        # 950PR against 354 for bf16, a 7.7x penalty. It is paid by whatever a policy keeps in
+        # fp32 -- pi05 keeps its entire vision tower there, which measured 62% of device time
+        # for 15.6% of the step's FLOPs (single card, batch 32: 3.20 s -> 1.60 s once enabled).
+        if device.type == "npu":
+            try:
+                import torch_npu  # noqa: F401
+
+                torch.npu.matmul.allow_hf32 = cfg.tf32  # type: ignore[attr-defined]
+                torch.npu.conv.allow_hf32 = cfg.tf32  # type: ignore[attr-defined]
+            except (ImportError, AttributeError):
+                logging.warning(
+                    "tf32=%s was requested but torch.npu.{matmul,conv}.allow_hf32 is unavailable, "
+                    "so fp32 matmuls will run at full precision on this NPU stack.",
+                    cfg.tf32,
+                )
 
     # --- data (the main process downloads once; peers read the populated cache) ----------------
     if is_main_process():
