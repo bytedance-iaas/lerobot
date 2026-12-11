@@ -35,8 +35,15 @@
 #
 #   - `-950-`        : the SoC this is built for. The other branches (910b, 310p, a3) ship
 #                      kernels for different hardware.
-#   - `-ubuntu22.04-`: apt-based, which the system-package step below needs. The openeuler
-#                      tags are dnf and would need that step rewritten.
+#   - `-openeuler24.03-`: dnf-based, and NOT interchangeable with the `-ubuntu22.04-` tag.
+#                      Cross-machine HCCL opens the RoCE NICs through libibverbs, and the
+#                      provider for this platform's cards (`xscale_1..4`) ships only in
+#                      rdma-core >= 50. Ubuntu 22.04's apt tops out at 39.0-1, whose 15
+#                      providers do not include libxscale -- measured by installing it in a
+#                      container on the target host. openeuler 24.03 SP4 carries it in
+#                      `libibverbs-50.0` (`/usr/lib64/libibverbs/libxscale-rdmav34.so` plus
+#                      `/etc/libibverbs.d/xscale.driver`). Neither base image preinstalls
+#                      rdma-core, so the system-package step below adds it explicitly.
 #   - `2.10.0`       : held at the torch minor the policies here were validated against, so
 #                      a CANN bump moves one variable and not two. The tags also offer 2.11
 #                      and 2.12, both inside lerobot's `torch>=2.7,<2.16.0`.
@@ -56,7 +63,7 @@
 # an ARG default silently, so every "CANN 9.2" image built under that name was in fact 9.1.
 # Naming the arg something the pipeline does not pass makes the version in this file the one
 # that ships. Override it explicitly with --build-arg ASCEND_BASE_IMAGE=.
-ARG ASCEND_BASE_IMAGE=m.daocloud.io/quay.io/ascend/torch-npu:2.10.0.post7-cann9.2.0-950-ubuntu22.04-py3.12
+ARG ASCEND_BASE_IMAGE=m.daocloud.io/quay.io/ascend/torch-npu:2.10.0.post7-cann9.2.0-950-openeuler24.03-py3.12
 FROM ${ASCEND_BASE_IMAGE}
 
 # Extras to install. The default covers the policies that have been exercised on NPU; add
@@ -70,24 +77,42 @@ FROM ${ASCEND_BASE_IMAGE}
 # the pure-torch neighborhood path by design. Measured on 950PR: it trains.
 ARG LEROBOT_EXTRAS=dataset,training,transformers-dep,peft,diffusion,pi,smolvla,groot,eo1,evo1,xvla,wallx,molmoact2,multi_task_dit,lingbot_va,vla_jepa,fastwam,dreamzero,flux3,pusht,cosmos3,dm05,fineart_vla,g05,lawam,longwam,wall_oss_05
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    # MuJoCo has to render the camera observations offscreen. EGL is not an option on an
-    # Ascend host: an EGL device is a DRM render node (/dev/dri/renderD*) backed by a
-    # graphics driver, and an NPU box exposes only /dev/davinci*, so EGL enumerates zero
-    # devices even with libEGL installed. OSMesa rasterises on the CPU and needs no device.
-    MUJOCO_GL=osmesa \
+# MuJoCo has to render the camera observations offscreen. EGL is not an option on an Ascend
+# host: an EGL device is a DRM render node (/dev/dri/renderD*) backed by a graphics driver, and
+# an NPU box exposes only /dev/davinci*, so EGL enumerates zero devices even with libEGL
+# installed. OSMesa rasterises on the CPU and needs no device.
+#
+# There is no DEBIAN_FRONTEND here any more: it went with the apt step, and dnf has no
+# interactive prompt to suppress.
+ENV MUJOCO_GL=osmesa \
     PYOPENGL_PLATFORM=osmesa \
     # HCCL defaults to port 16666 and fails with "EI0020: reuse port" when anything else on
     # the host already holds it. Giving it a private range makes multi-card runs reproducible.
     HCCL_NPU_SOCKET_PORT_RANGE=25000-25200
 
-# libosmesa6 is the renderer chosen above; libegl1/libgl1/libopengl0 are still needed
-# because PyOpenGL resolves them at import time regardless of the platform in use.
+# mesa-libOSMesa is the renderer chosen above; mesa-libEGL/mesa-libGL/libglvnd-opengl are
+# still needed because PyOpenGL resolves them at import time regardless of the platform in use.
 # ffmpeg is for dataset video encoding (PyAV ships its own decode libs inside the wheel).
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        libosmesa6 libegl1 libgl1 libopengl0 libglib2.0-0 \
-        ffmpeg git curl build-essential \
-    && rm -rf /var/lib/apt/lists/*
+# gcc/gcc-c++/make stand in for Debian's build-essential.
+#
+# rdma-core is what makes multi-node training possible at all. HCCL's data plane opens the
+# RoCE NICs with verbs, so without libibverbs and the card's provider the first collective
+# dies with
+#     hcclCommInitRootInfoConfig ... error code is 19 (call network api fail)
+# which reads like a topology or firewall problem and is neither. It is also not enough on its
+# own: verbs reaches the NIC through /dev character devices, so the container must be started
+# with `--device=/dev/infiniband/uverbs<N>` for each RoCE card (and `rdma_cm`). `--network=host`
+# and `--privileged` do NOT substitute -- they share the network namespace, which the verbs
+# data path never touches.
+#
+# Versions available in this base image's repos (OS/update/everything/EPOL), checked before
+# this change: mesa 24.0.3, glib2 2.78.3, ffmpeg 6.1.1, git 2.54.0, curl 8.4.0, gcc 12.3.1,
+# make 4.4.1, rdma-core 50.0.
+RUN dnf install -y \
+        mesa-libOSMesa mesa-libEGL mesa-libGL libglvnd-opengl glib2 \
+        ffmpeg git curl gcc gcc-c++ make \
+        rdma-core \
+    && dnf clean all
 
 # Aliyun mirror: pulling from pypi.org inside CN turns a 3-minute build into a 40-minute one.
 #
@@ -310,10 +335,13 @@ RUN py=$(python3 -c "import sys; print('cp%d%d' % sys.version_info[:2])") \
 # all came out OFF by autodetection. Forcing them would ship a configuration that has never
 # been run on hardware, which is the opposite of what pinning is for.
 #
-# No apt package is added either, for the same reason. Upstream's install guide asks for
-# python3-dev, zlib1g-dev and libedit-dev; none of the three is installed in this image, and
-# the verified build succeeded without them -- the container it ran in IS this image. cmake
-# and ninja arrive from pip via scikit-build-core's build requirements.
+# No system package is added either, for the same reason. Upstream's install guide asks for
+# python3-dev, zlib1g-dev and libedit-dev; none of the three was installed when this build was
+# verified, and it succeeded without them. That verification ran on the `-ubuntu22.04-` base
+# this file used before the openeuler switch above, so it no longer describes the image byte
+# for byte -- the claim to re-check on the next build is that TileLang still compiles without
+# openeuler's equivalents (python3-devel, zlib-devel, libedit-devel). cmake and ninja arrive
+# from pip via scikit-build-core's build requirements.
 #
 # Dependency resolution is safe here, and that was checked rather than assumed: a
 # `pip install --dry-run` over tilelang's requirements reports torch (2.10.0+cpu) and numpy
