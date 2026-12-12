@@ -47,8 +47,8 @@
 # external images -- nvidia/cuda, quay.io ascend/cann -- that move a few times a year.)
 #
 # Only the selected stage is pulled; the other is resolved for its manifest and then dropped.
-ARG BASE_CUDA=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot:806487583ce3dc2ff79e2a9f3f55312493665d38
-ARG BASE_NPU=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-npu:806487583ce3dc2ff79e2a9f3f55312493665d38
+ARG BASE_CUDA=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot:307b0f96d02251b4e2e9c4bdf230e0c62d3a1ab7
+ARG BASE_NPU=iaas-us-cn-beijing.cr.volces.com/physicalai/lerobot-npu:307b0f96d02251b4e2e9c4bdf230e0c62d3a1ab7
 ARG VARIANT=cuda
 
 FROM ${BASE_CUDA} AS base-cuda
