@@ -14,7 +14,9 @@
 #
 # Optional:
 #   HELM_VERSION             helm to fetch when the runner has none (default: latest)
-#   ALLOW_OVERWRITE=1        push even if that chart version is already in the registry
+#   ALLOW_OVERWRITE=1        push without asking the registry first: replaces a version already
+#                            published with different content, and pushes even when the registry
+#                            will not say whether it is (both normally errors — see below)
 #
 # Nothing here needs root or a package manager. The CI image runs as nobody on a
 # release old enough that its package sources are gone, so the only things
@@ -102,9 +104,8 @@ if ! command -v helm >/dev/null 2>&1; then
   echo "helm ready: $(helm version --short 2>&1)"
 fi
 
-# Name and version come from Chart.yaml, which is also where helm reads them, so each
-# package is simply whatever lands in its own otherwise-empty directory. That keeps a
-# chart's identity in one place and this script out of the business of parsing YAML.
+# Each package is simply whatever lands in its own otherwise-empty directory, and its
+# name and version are read back out of it — see the note below.
 declare -a packages=()
 for chart in "${charts[@]}"; do
   dir="charts/${chart}"
@@ -118,13 +119,22 @@ for chart in "${charts[@]}"; do
 
   mkdir -p "${work}/pkg/${chart}"
   helm package "${dir}" --destination "${work}/pkg/${chart}"
-  # Name and version are read from Chart.yaml rather than split out of the filename:
-  # `<name>-<version>.tgz` is ambiguous once a version carries a prerelease tag, and
-  # livekit-0.5.0-rc.1.tgz would split as name=livekit-0.5.0 version=rc.1 — coordinates
-  # that exist nowhere, so the already-published check below would probe a miss and pass.
-  cname="$(grep -E '^name:' "${dir}/Chart.yaml" | head -1 | awk '{print $2}')"
-  cver="$(grep -E '^version:' "${dir}/Chart.yaml" | head -1 | awk '{print $2}')"
-  packages+=("${cname}|${cver}|$(echo "${work}/pkg/${chart}"/*.tgz)")
+  package="$(echo "${work}/pkg/${chart}"/*.tgz)"
+  # Name and version are read from the package — that is, as helm itself parsed Chart.yaml, which
+  # is also what `helm push` tags the chart with. Grepping Chart.yaml keeps YAML quoting:
+  # `version: "0.8.0"` reads as "0.8.0", quotes included, which names no tag, so the
+  # already-published check below would probe a miss and push over what is there.
+  # The archive's top-level directory is the chart name and the file is <name>-<version>.tgz, so
+  # with the name known the version is unambiguous even with a prerelease tag — splitting on
+  # dashes alone, livekit-0.5.0-rc.1.tgz could as well be livekit-0.5.0 at version rc.1.
+  entries="$(tar -tzf "${package}")"
+  cname="${entries%%/*}"
+  cfile="${package##*/}"
+  [[ "${cfile}" == "${cname}-"*.tgz ]] ||
+    { echo "error: cannot read the chart version from ${cfile} (chart name ${cname})" >&2; exit 1; }
+  cver="${cfile#"${cname}-"}"
+  cver="${cver%.tgz}"
+  packages+=("${cname}|${cver}|${package}")
 done
 
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
@@ -145,19 +155,49 @@ printf '%s' "${HELM_REGISTRY_PASSWORD}" |
   helm registry login "${registry}" --username "${HELM_REGISTRY_USERNAME}" \
     --password-stdin --registry-config "${config}"
 
+# Whether a chart version is already in the registry: prints present or absent. Only a definite
+# "not found" counts as absent. Any other failure — a 5xx, a timeout, missing or refused
+# credentials — says nothing about the chart, and taking it for absent would send the push ahead
+# to overwrite whatever is there; so it prints helm's error and returns non-zero instead.
+# helm reports a missing tag and a missing repository alike as `<ref>: not found`, whereas an
+# auth failure can read `basic credential not found` — hence the colon in the match.
+published_state() {
+  local ref="$1" version="$2" err
+  if err="$(helm show chart "${ref}" --version "${version}" --registry-config "${config}" 2>&1 >/dev/null)"; then
+    echo present
+  elif grep -qE ': not found$' <<<"${err}"; then
+    echo absent
+  else
+    echo "error: cannot tell whether ${ref##*/} ${version} is already published:" >&2
+    printf '       %s\n' "${err}" >&2
+    echo "       Retry once the registry answers, or set ALLOW_OVERWRITE=1 to push without asking." >&2
+    return 1
+  fi
+}
+
 # Republishing the SAME chart under the SAME version is what CI does on every commit that did
 # not touch a chart, so it must not be an error. Publishing a DIFFERENT chart under a version
 # already taken is the thing worth stopping for: helm push overwrites without complaint, and two
 # different charts then answer to one number with no way to tell them apart afterwards. So the
 # check is on content, not on presence — and every chart is processed before exiting, or a
 # conflict in the first would keep a legitimately bumped second one from ever being published.
-conflicts=0
+# A chart whose state the registry will not tell is skipped the same way: the other charts here
+# are separate deployments, so one unanswerable probe is no reason to hold the rest back.
+problems=0
 for entry in "${packages[@]}"; do
   IFS='|' read -r name version package <<< "${entry}"
   ref="oci://${registry}/${namespace}/${name}"
 
-  if [[ "${ALLOW_OVERWRITE:-0}" != "1" ]] &&
-     helm show chart "${ref}" --version "${version}" --registry-config "${config}" >/dev/null 2>&1; then
+  if [[ "${ALLOW_OVERWRITE:-0}" != "1" ]]; then
+    if ! state="$(published_state "${ref}" "${version}")"; then
+      problems=$((problems + 1))
+      continue
+    fi
+  else
+    state=absent
+  fi
+
+  if [[ "${state}" == present ]]; then
     # Compare extracted trees rather than digests: `helm package` records file mtimes, so
     # repackaging the same source yields a different byte stream and a different digest.
     cmp_dir="${work}/cmp/${name}"
@@ -173,7 +213,7 @@ for entry in "${packages[@]}"; do
     echo "error: ${name} ${version} is already in the registry, with DIFFERENT content." >&2
     echo "       Bump version: in charts/${name}/Chart.yaml, or set ALLOW_OVERWRITE=1 if you" >&2
     echo "       really mean to replace what is published." >&2
-    conflicts=$((conflicts + 1))
+    problems=$((problems + 1))
     continue
   fi
 
@@ -181,4 +221,4 @@ for entry in "${packages[@]}"; do
   helm push "${package}" "oci://${registry}/${namespace}" --registry-config "${config}"
 done
 
-[[ "${conflicts}" -eq 0 ]] || exit 1
+[[ "${problems}" -eq 0 ]] || exit 1
