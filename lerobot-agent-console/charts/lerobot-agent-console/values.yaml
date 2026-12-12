@@ -46,7 +46,7 @@ image:
   #  swap the host for iaas-us to list the dev pipeline's builds instead)
   # ⚠️ Verify the tag exists before deploying — a sha that was never built gives
   # ImagePullBackOff, and if you have just deleted the PVC there is nothing to roll back to.
-  tag: "release_v2"
+  tag: ""
   pullPolicy: IfNotPresent
 
 # Empty on purpose. The GPU request below is what schedules this pod, so pinning a node is never
