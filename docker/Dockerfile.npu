@@ -108,11 +108,25 @@ ENV MUJOCO_GL=osmesa \
 # Versions available in this base image's repos (OS/update/everything/EPOL), checked before
 # this change: mesa 24.0.3, glib2 2.78.3, ffmpeg 6.1.1, git 2.54.0, curl 8.4.0, gcc 12.3.1,
 # make 4.4.1, rdma-core 50.0.
+#
+# ⚠️ rdma-core is NOT enough on its own, and this cost a console build to find out. On
+# openEuler the library, the 20 providers and ibv_devinfo are in SEPARATE packages, and
+# rdma-core declares no dependency on them -- measured in an openEuler 24.03 SP4 container:
+# after `dnf install rdma-core`, `rpm -q libibverbs` says not installed, /usr/lib64 has no
+# libibverbs*, and `ldconfig -p | grep libibverbs` returns nothing. So the image this file
+# built had rdma-core 50.0 and still no way to open a RoCE NIC -- the very thing the move to
+# openEuler was for. libibverbs-50.0 is what carries libxscale-rdmav34.so and
+# /etc/libibverbs.d/xscale.driver; libibverbs-utils carries ibv_devinfo.
+# The two checks after the install are the gate: a provider that silently is not there turns
+# into HCCL falling back to TCP, which looks like a slow run and not like a broken image.
 RUN dnf install -y \
         mesa-libOSMesa mesa-libEGL mesa-libGL libglvnd-opengl glib2 \
         ffmpeg git curl gcc gcc-c++ make \
-        rdma-core \
-    && dnf clean all
+        rdma-core libibverbs libibverbs-utils \
+    && dnf clean all \
+    && ldconfig -p | grep -q 'libibverbs\.so' \
+    && test -e /usr/lib64/libibverbs/libxscale-rdmav34.so \
+    && test -e /etc/libibverbs.d/xscale.driver
 
 # Aliyun mirror: pulling from pypi.org inside CN turns a 3-minute build into a 40-minute one.
 #
