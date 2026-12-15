@@ -8,3 +8,10 @@ type: application
 #              because it is bumped far more often than the chart and CI sets it per build.
 version: 2.0.0
 appVersion: "0.7.0-bytedance"
+
+keywords:
+  - lerobot
+
+home: https://huggingface.co/lerobot
+sources:
+  - https://github.com/bytedance-iaas/lerobot
