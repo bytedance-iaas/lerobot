@@ -6,9 +6,9 @@ separate app shipped in the same image, so its shell and its agent act on the sa
 
 | added          | what it gives you                                                                                                                                             |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Browser shell  | A real PTY in the LeRobot container — run `lerobot-train`, `lerobot-eval`, `lerobot-record` without `kubectl exec`.                                            |
 | AI agent       | hermes with the `robot_sft` skill preloaded: plan an SFT run, inspect a dataset, evaluate a checkpoint. Safe commands run on their own; risky ones ask first.  |
 | Remote teleop  | The `livekit` chart adds a self-hosted SFU, so a robot on a home Mac is driven from the cloud. Both ends dial out, so NAT on either side is fine.              |
+| Faster training | The image carries LeRobot training-path fixes, so training runs faster than on a stock image. |
 | Public entry   | APIG gives the console an HTTPS URL, and a per-pod PVC keeps the agent's config and skill across restarts.                                                     |
 
 ## Before you deploy: create the auth Secret
