@@ -1,95 +1,32 @@
-## Installing
+# LeRobot on Kubernetes
 
-The real install path is the **VKE console → 创建 Helm 应用** page: pick the chart, edit
-`values.yaml` in the text box, name the release, deploy. There is no shell in that flow, so the
-charts create everything they need — with one deliberate exception: credentials. Those come from
-a Secret you make first, on the console's own **密钥 (Secret)** page, which needs no shell either.
+These charts deploy the [LeRobot Agent Console](../README.md), which turns a plain LeRobot image
+into something you can operate from a browser. LeRobot itself is unchanged: the console is a
+separate app shipped in the same image, so its shell and its agent act on the same checkout.
 
-`values.yaml` therefore ships **installable-anywhere defaults**, not our deployment:
+| added          | what it gives you                                                                                                                                             |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Browser shell  | A real PTY in the LeRobot container — run `lerobot-train`, `lerobot-eval`, `lerobot-record` without `kubectl exec`.                                            |
+| AI agent       | hermes with the `robot_sft` skill preloaded: plan an SFT run, inspect a dataset, evaluate a checkpoint. Safe commands run on their own; risky ones ask first.  |
+| Remote teleop  | The `livekit` chart adds a self-hosted SFU, so a robot on a home Mac is driven from the cloud. Both ends dial out, so NAT on either side is fine.              |
+| Public entry   | APIG gives the console an HTTPS URL, and a per-pod PVC keeps the agent's config and skill across restarts.                                                     |
 
-- `image.tag` is empty and required. The chart deliberately does not track the image: the
-  pipeline tags every build with its commit sha and publishes no `latest`, so pinning one here
-  would mean republishing the chart for every build. Chart version and image version are
-  different things. Pass `--set image.tag=<sha>` (or set it in the values box), and check the
-  tag exists first — `oras repo tags <repo>` — because a sha that was never built gives
-  ImagePullBackOff.
-- `auth.existingSecret` names a Secret you create beforehand; the install FAILS until it is set.
-  The chart will not take credentials through values: Helm keeps values verbatim in the release
-  history, so `helm get values` reads them back — on every past revision, which means rotating a
-  password does not remove the old one. Create it on the VKE console's 密钥 page (no shell
-  needed) or with `kubectl create secret generic <name> --from-literal=username=… --from-literal=password=…`,
-  in the SAME namespace as the release. Key names default to `username`/`password`; point
-  `auth.usernameKey` / `auth.passwordKey` at whatever your Secret already uses.
-- `nodeSelector: {}` — the GPU request schedules the pod. A hostname from our cluster would
-  leave it Pending forever on yours.
-- `apig.enabled: false` — the console works in-cluster without it. Turn it on when you know which
-  gateway to use: `create: false` + `existingId` adopts one from the APIG console, while
-  `create: true` + `subnetIds` provisions a new one. ⚠️ A provisioned gateway is deleted by
-  `helm uninstall`, taking its `*.volceapi.com` domain with it.
+## Before you deploy: create the auth Secret
 
-  **Both modes install in one step.** They bind from opposite sides, which is why:
+Neither chart ships credentials, on purpose — the console hands out a root shell on a GPU node.
+Rendering fails until you point it at a Secret you made yourself.
 
-  |                 | binds by                                                       | renders an APIGInstance              |
-  | --------------- | -------------------------------------------------------------- | ------------------------------------ |
-  | `create: false` | `loadbalancer-id` annotation on the Ingress, from `existingId` | no — the adopted gateway has its own |
-  | `create: true`  | the APIGInstance watching this namespace and ingress class     | yes                                  |
+On the business cluster where LeRobot is installed, open **配置管理 → 密钥** and create an
+**Opaque** Secret in the **same namespace as the LeRobot release**:
 
-  So with `create: true` the gateway's id never has to come back into values, and it must not:
-  writing `existingId` sets `spec.id`, which the CRD treats as immutable, and every later upgrade
-  is then rejected with `spec.id: Forbidden: forbidden to update`. The chart refuses that
-  combination at render time. An earlier version of this chart did require reading `status.id`
-  back and upgrading again; `apig.retainOnDelete` also arrived with that change, and the fields
-  now match the RLinf chart one for one.
+| field      | value                                     |
+| ---------- | ----------------------------------------- |
+| name       | `lerobot-auth`                            |
+| `username` | the login you want, e.g. `lerobot-admin`  |
+| `password` | a strong password from a password manager |
 
-  The gateway's public `*.volceapi.com` name is assigned by APIG and is **not exposed anywhere in
-  Kubernetes** — not in the CRD status, not on the Ingress. Read it from the APIG console. For
-  anything long-lived, bind your own domain there and CNAME it, so the URL survives the
-  gateway.
-
-- `livekit.nodeIp` may be left empty: an init container waits for this chart's own CLB to be
-  assigned a public IP and passes it to the server. Set it explicitly to skip the wait — the
-  init container and its RBAC then disappear from the release.
-
-Cluster-specific values you will have to change regardless: `persistence.storageClass`,
-`livekit.service.subnetId`, and `image.repository` if you mirror the image.
-
-### LiveKit: where nodeIp comes from
-
-`nodeIp` is the address LiveKit hands clients as their ICE candidate. It must be the **public IP
-of this release's CLB**, and the chart is what creates that CLB — so the value does not exist
-until after the first install. An init container closes that gap: it waits for the Service to be
-assigned an address (up to 10 minutes, logging each attempt) and writes it out for the server.
-Setting `nodeIp` explicitly skips it, and the ServiceAccount/Role go with it.
-
-⚠️ **It cannot be discovered by STUN, and getting it wrong fails misleadingly**: signalling
-connects, the call looks alive, media never flows. LiveKit's `use_external_ip` finds the address
-by STUN — that is the pod's _egress_ IP, which on this cluster measured 124.174.58.65 while the
-CLB's _ingress_ IP was 115.190.7.216. Two different addresses; nothing listens on the egress one.
-
-If the address matters long-term, allocate an EIP yourself and bind the CLB to it: `nodeIp` is
-then known before the first install and survives re-creating the release.
-
-`helm uninstall` deliberately leaves the CLB behind (`helm.sh/resource-policy: keep`), because
-deleting it does not give the public IP back and every client has that IP in its `--livekit-url`.
-For a throwaway install that protection is only a billed leftover and an EIP out of quota, so set
-`service.keepOnUninstall: false` and uninstall cleans up after itself.
-
-### Deploying with the CLI instead
-
-There are no per-environment values files in this repo on purpose — an environment's file wants
-to hold its password, and that is not a thing to commit (nor, since the `existingSecret` change,
-a thing the charts will read). Generate one at deploy time:
-
-```bash
-cat charts/lerobot-agent-console/values.yaml > /tmp/values-activate.yaml   # start from the defaults
-# then append the environment's overrides, e.g. auth.existingSecret, image.tag, apig.*
-helm upgrade --install <release> charts/lerobot-agent-console \
-  -f /tmp/values-activate.yaml --reset-values
-```
-
-`values-activate.yaml` is gitignored anywhere under `charts/`. Always pass `--reset-values`:
-without it `helm upgrade` reuses the previous release's values, and a stale `image.tag` override
-silently outranks the one in the chart.
+Then on the LeRobot deployment page, set **auth.existingSecret** to `lerobot-auth` under
+**参数配置** and retry the deploy.
 
 # Helm charts
 
@@ -102,36 +39,6 @@ files is for.
 | ----------------------- | -------------------------------------------------------- | --------------------------------------------------------------------- |
 | `lerobot-agent-console` | console StatefulSet + headless Service                   | dev and test are the **same chart**, differing only by `nameOverride` |
 | `livekit`               | LiveKit SFU: Deployment + ConfigMap + its own public CLB | **shared by both consoles** — see below                               |
-
-## Install / upgrade
-
-```bash
-export KUBECONFIG=~/Downloads/kube.conf
-
-# dev
-helm upgrade --install lerobot-agent-console charts/lerobot-agent-console
-
-# test — same chart, one value different
-helm upgrade --install lerobot-agent-console-test charts/lerobot-agent-console \
-  -f charts/lerobot-agent-console/values-test.yaml
-
-# livekit — nodeIp is REQUIRED (the chart refuses to render without it: a wrong value makes
-# ICE hand clients an unroutable address and media never connects)
-helm upgrade --install livekit charts/livekit \
-  --set nodeIp=$(kubectl get svc livekit-clb -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-```
-
-Ship a new image without touching the chart:
-
-```bash
-helm upgrade lerobot-agent-console charts/lerobot-agent-console \
-  --set image.tag=$(git rev-parse HEAD) --reuse-values
-```
-
-**Resource names come from `nameOverride`, not the release name.** That value decides the PVC
-name (`hermes-home-<name>-0`) and the pod DNS the multi-node training dials, so it is pinned in
-values rather than inherited — installing under a different release name still produces the
-right objects.
 
 ## Inspecting what is actually deployed
 
@@ -194,28 +101,21 @@ helm template lerobot-agent-console charts/lerobot-agent-console | kubectl apply
 
 ## Secrets are not in the charts
 
-Both charts reference Secrets by name and never create them:
+Both charts reference Secrets by name and never create them. The console's is the one above;
+LiveKit needs its own:
 
 ```bash
-kubectl create secret generic <console-secret> --from-literal=username=<u> --from-literal=password=<p>
 kubectl create secret generic <livekit-secret> --from-literal=keys='<api_key>: <api_secret>'
 ```
 
 Neither chart has a credential fallback, on purpose: one hands out a root shell on a GPU node,
-the other signs access tokens for an SFU on a public CLB. Point `auth.existingSecret` at the
-Secret's name; it must be in the same namespace as the release. Rendering fails without it, which
-is a better failure than starting.
-
-```bash
-helm upgrade --install <release> charts/lerobot-agent-console \
-  --set image.tag=<sha> --set auth.existingSecret=lerobot-console-auth
-```
+the other signs access tokens for an SFU on a public CLB.
 
 `auth.usernameKey` / `auth.passwordKey` exist for adopting a Secret that already uses other key
 names, without rebuilding it around a live password. Ours needed that once — `lerobot-console-auth`
 predates the chart and stored the name under `user` — but it now carries `username` as well, so
 the defaults apply and nothing overrides them. The old `user` key is still there because the
-running release references it; drop it once every release is on a chart ≥ 0.4.
+running release references it; drop it once every release is on a chart >= 0.4.
 
 ## Publishing to the OCI registry
 

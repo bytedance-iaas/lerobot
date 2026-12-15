@@ -1,6 +1,6 @@
 apiVersion: v2
 name: lerobot-agent-console
-description: LeRobot Agent Console — a GPU StatefulSet with a per-pod PVC, fronted by APIG.
+description: Browser shell, AI agent and remote teleoperation on a LeRobot image with faster training
 type: application
 # version    = the chart's own version; bump on any template change.
 # appVersion = informational only: the LeRobot release this console tracks, with a -bytedance

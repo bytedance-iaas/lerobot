@@ -1,6 +1,6 @@
 apiVersion: v2
 name: livekit
-description: Self-hosted LiveKit SFU on its own public CLB, for WebRTC teleoperation.
+description: Self-hosted LiveKit SFU on its own public CLB — adds WebRTC teleoperation of a real LeRobot robot from the cloud.
 type: application
 version: 0.8.0
 appVersion: "1.0"
