@@ -1,7 +1,5 @@
 # lerobot
 
-VKE application template · Helm chart 2.0.0.
-
 ## What it adds to LeRobot
 
 LeRobot itself is unchanged. This template ships it as something you can operate from a browser:
@@ -25,5 +23,3 @@ in the **same namespace as the release**:
 
 Then set **auth.existingSecret** to `lerobot-auth` under **参数配置** and deploy. Confirm GPU and
 storage availability first.
-
-Default container image: `ai-containers-cn-beijing.cr.volces.com/physicalai/lerobot-agent-console:v2_590bc8be939fc19555d8b688f4b9e5f09c3c05ea`.
