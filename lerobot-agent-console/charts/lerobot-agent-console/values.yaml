@@ -65,7 +65,7 @@ resources:
 capabilities: ["IPC_LOCK"]
 
 persistence:
-  storageClass: ebs-essd
+  storageClass: ebs-ssd
   # The REAL size: both bound PVCs are 1Ti (spec and status), resized by editing the PVCs
   # directly. The live StatefulSet templates still say 128Gi, because editing a PVC does not —
   # and cannot — update the template it came from.
